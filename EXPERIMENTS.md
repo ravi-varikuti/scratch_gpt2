@@ -69,3 +69,25 @@ Running log of controlled ablations on Clemson Palmetto (`FineWeb-Edu`, `uint16`
 
 ### Decision (Round 3 — Chinchilla IsoFLOP Scaling)
 * Use fixed $\mu$P (`scale = 8.0 / Dh`, `base_lr = 4e-3`) across 3 IsoFLOP compute budgets ($C_1=3\times10^{16}$, $C_2=10^{17}$, $C_3=3\times10^{17}$) × 4 model sizes = **12 runs** via [slurm/launch_chinchilla.sh](file:///home/ravi/my_llm/slurm/launch_chinchilla.sh).
+
+---
+
+## Round 3 — Empirical Chinchilla IsoFLOP Scaling Laws
+
+* **Date:** 2026-12-20
+* **Setup:** Mini-Llama + fixed $\mu$P (`scale = 8.0 / Dh`, `lr = 4e-3`), `65,536` tok/step, full cosine decay across 3 compute budgets $C = 6 \cdot N_{\text{non-emb}} \cdot D$ (12 runs; `c3_n85m` & `c3_n134m` ran multi-node 2×2 V100 at 80%×4 GPU utilization).
+
+### Measured IsoFLOP Results
+
+| Budget $C$ | `n11m` (10.6M) | `n25m` (25.7M) | `n50m` (49.6M) | `n85m` (85.0M) | `n134m` (136.5M) | Fitted $N^*$ | Fitted $D^*$ | $D^*/N^*$ | Fitted $L^*$ |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **$C_1 = 3\times10^{16}$** | **`3.7800`** | `3.9422` | `4.2041` | `5.1583` | — | `8.6M` | `584M` | `68.2` | `3.7735` |
+| **$C_2 = 1\times10^{17}$** | `3.6662` | **`3.6086`** | `3.6727` | `3.8528` | — | `22.0M` | `756M` | `34.3` | `3.5949` |
+| **$C_3 = 3\times10^{17}$** | — | `3.4905` | **`3.4239`** | `3.4387` | `3.5014` | `57.4M` | `871M` | `15.2` | `3.4220` |
+
+### Power-Law Fit ([fit_scaling_law.py](file:///home/ravi/my_llm/fit_scaling_law.py))
+* $N^*(C) \propto C^{0.83}$ (using `N_non_emb`; steeper than Chinchilla's `0.50` because at 11M–25M scale our 50k vocab embeddings are 50–65% of total params and aren't charged in $6 N_{\text{non-emb}} D$).
+* $L^*(C) = 1.69 + 43.71 \cdot C^{-0.0802}$ (all 3 budgets) / $1.69 + 56.51 \cdot C^{-0.0866}$ ($C_2, C_3$ interior valleys).
+* **Out-of-sample prediction for $C_4 = 1 \times 10^{18}$ FLOPs (3.3× larger than $C_3$):**
+  * **Predicted `val_loss`:** **`3.250 – 3.267`**
+  * **Showdown runs at $C_4 = 10^{18}$:** `c4_n85m` (`30,000` steps, `23.1` tok/param — classic Chinchilla 20:1) vs. `c4_n134m` (`18,650` steps, `8.9` tok/param — empirical non-emb fit).

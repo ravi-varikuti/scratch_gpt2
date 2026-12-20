@@ -1,10 +1,11 @@
 #!/bin/bash
 #SBATCH --job-name=gpt_v100_mn
 #SBATCH --nodes=2
-#SBATCH --ntasks-per-node=1
-#SBATCH --cpus-per-task=8
+#SBATCH --ntasks=4
+#SBATCH --ntasks-per-node=2
+#SBATCH --cpus-per-task=4
 #SBATCH --gres=gpu:v100:2
-#SBATCH --mem=64G
+#SBATCH --mem=16G
 #SBATCH --time=06:00:00
 #SBATCH --output=logs/%x_%j.out
 
