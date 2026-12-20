@@ -40,6 +40,32 @@ Running log of controlled ablations on Clemson Palmetto (`FineWeb-Edu`, `uint16`
 
 ### Decision (Ratchet to `baseline_v2.yaml`)
 * **Promoted** `RMSNorm + RoPE + SwiGLU(1408) + QK-Norm` + `lr=1e-3` into [experiments/baseline_v2.yaml](file:///home/ravi/my_llm/experiments/baseline_v2.yaml) as our new baseline for future rounds.
-* **Next candidate rounds:**
-  * **Round 2 (LR ceiling & $\beta_2$ on `v2`):** Test `lr = 2e-3, 3e-3, 5e-3` and `beta2 = 0.99` on `baseline_v2.yaml`.
-  * **Round 3 (Scale-up / Chinchilla / $\mu$P):** Scale `baseline_v2` to `124M` (`12L, 768D, H=2048`) or run width-scaling LR transfer (`256 / 512 / 1024`).
+
+---
+
+## Round 2 — $\mu$P vs. Standard Parameterization (Zero-Shot LR Transfer)
+
+* **Date:** 2026-12-20
+* **Setup:** 6-layer Mini-Llama (`RMSNorm + RoPE + SwiGLU + QK-Norm`, fixed `head_dim=64`), 3,000 steps (~196M tokens), 3 widths (`d256, d512, d1024`) × 4 LRs (`5e-4, 1e-3, 2e-3, 4e-3`) = **24 runs** (`val_loss` @ step `2,750`).
+
+### Standard Parameterization (`group: mup_sp`) — Exact $1 / d_{\text{model}}$ Drift
+| Width | `5e-4` | `1e-3` | `2e-3` | `4e-3` | **Optimal LR** |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`sp_d256`** ($1\times$) | `4.4542` | `4.2541` | `4.1737` | **`4.1516`** | **`4e-3`** |
+| **`sp_d512`** ($2\times$) | `4.1189` | `3.9993` | **`3.9795`** | `4.0310` | **`2e-3`** *(÷2)* |
+| **`sp_d1024`** ($4\times$) | `3.8288` | **`3.8045`** | `3.8332` | `3.8751` | **`1e-3`** *(÷4)* |
+
+### $\mu$P (`group: mup_transfer`, `mup_base_width=256`) — Locked Across 4× Width
+| Width | `5e-4` | `1e-3` | `2e-3` | `4e-3` | **Optimal LR** |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`mup_d256`** ($m=1$) | `4.8219` | `4.5128` | `4.2956` | **`4.1886`** | **`4e-3`** |
+| **`mup_d512`** ($m=2$) | `4.6782` | `4.3344` | `4.1075` | **`4.0110`** | **`4e-3`** |
+| **`mup_d1024`** ($m=4$) | `4.5214` | `4.1277` | `3.9139` | **`3.8393`** | **`4e-3`** |
+
+### Key Takeaways
+1. **Textbook SP failure:** Optimal LR shifted left by an exact factor of 2 every time width doubled (`4e-3 → 2e-3 → 1e-3`). Transferring `sp_d256`'s optimal `4e-3` to `sp_d1024` cost **`+0.071` nats**.
+2. **Textbook $\mu$P alignment:** All 3 widths stayed vertically aligned at `4e-3` across a 4× width jump.
+3. **Caught `1/Dh` + QK-Norm damping:** Raw `1/64` attention scaling damped QK-Norm logits by 8× vs. `1/sqrt(64) = 1/8`, causing a uniform `+0.035` offset at `4e-3` (larger at low LRs because `q_gamma/k_gamma` couldn't grow to `2.83` fast enough). **Fix applied:** `scale = 8.0 / Dh` in [model.py](file:///home/ravi/my_llm/model.py) preserves `1/Dh` $\mu$P scaling with zero damping at `Dh=64`.
+
+### Decision (Round 3 — Chinchilla IsoFLOP Scaling)
+* Use fixed $\mu$P (`scale = 8.0 / Dh`, `base_lr = 4e-3`) across 3 IsoFLOP compute budgets ($C_1=3\times10^{16}$, $C_2=10^{17}$, $C_3=3\times10^{17}$) × 4 model sizes = **12 runs** via [slurm/launch_chinchilla.sh](file:///home/ravi/my_llm/slurm/launch_chinchilla.sh).

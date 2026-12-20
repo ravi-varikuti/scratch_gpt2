@@ -175,8 +175,9 @@ def mha(x, p, cfg: GPTConfig, rope_freqs=None):
         K = apply_rope(K, cos, sin)
 
     # Attention logits & softmax in float32 to prevent FP16 overflow/underflow.
-    # Under muP, attention scales by 1 / Dh (instead of 1 / sqrt(Dh)).
-    scale = (1.0 / Dh) if cfg.use_mup else (1.0 / math.sqrt(Dh))
+    # Under muP, attention scales as 1 / Dh (calibrated by 8.0 so Dh=64 starts at
+    # standard 1 / sqrt(64) temperature and doesn't damp QK-Norm by 8x).
+    scale = (8.0 / Dh) if cfg.use_mup else (1.0 / math.sqrt(Dh))
     scores = jnp.einsum("bhtd,bhsd->bhts", Q.astype(jnp.float32), K.astype(jnp.float32)) * scale
 
     mask = jnp.tril(jnp.ones((T, T), dtype=bool))[None, None, :, :]

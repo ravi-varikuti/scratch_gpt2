@@ -1,0 +1,16 @@
+# Chinchilla IsoFLOP model: 49.58M non-emb (81.77M total)
+base: ../baseline_v2.yaml
+group: chinchilla_isoflop
+run_name: n50m
+
+model:
+  n_layers: 10
+  d_model: 640
+  num_heads: 10
+  hidden_dim: 1728
+  use_mup: true
+  mup_base_width: 256
+
+train:
+  learning_rate: 4.0e-3
+  val_every: 250
