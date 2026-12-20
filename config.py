@@ -25,8 +25,15 @@ class GPTConfig:
     dtype: str = "float32"
 
     # Ablation & memory flags
-    use_residual_init: bool = True  # Scale Wo & W2 init by 1 / sqrt(2 * n_layers)
+    use_residual_init: bool = True  # Scale Wo & W2/W_down init by 1 / sqrt(2 * n_layers)
     use_remat: bool = False         # Gradient checkpointing per transformer block
+
+    # Suite B: GPT-2 -> Modern LLM architecture ablations (all False = vanilla GPT-2)
+    use_rmsnorm: bool = False       # LayerNorm -> RMSNorm
+    use_rope: bool = False          # Learned pos_emb -> Rotary Position Embeddings
+    use_swiglu: bool = False        # GELU MLP -> SwiGLU gated MLP
+    use_qk_norm: bool = False       # RMSNorm on Q and K before attention logits
+    rope_theta: float = 10000.0     # RoPE base frequency
 
     @property
     def compute_dtype(self) -> jnp.dtype:

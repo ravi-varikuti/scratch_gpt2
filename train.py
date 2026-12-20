@@ -78,6 +78,10 @@ def parse_args():
     p.add_argument("--dtype", choices=["float32", "float16", "bfloat16"], default="float16")
     p.add_argument("--no_residual_init", action="store_true")
     p.add_argument("--use_remat", action="store_true")
+    p.add_argument("--use_rmsnorm", action="store_true")
+    p.add_argument("--use_rope", action="store_true")
+    p.add_argument("--use_swiglu", action="store_true")
+    p.add_argument("--use_qk_norm", action="store_true")
 
     # Training (TrainConfig)
     p.add_argument("--seed", type=int, default=0)
@@ -120,6 +124,10 @@ def main():
         dtype=args.dtype,
         use_residual_init=not args.no_residual_init,
         use_remat=args.use_remat,
+        use_rmsnorm=args.use_rmsnorm,
+        use_rope=args.use_rope,
+        use_swiglu=args.use_swiglu,
+        use_qk_norm=args.use_qk_norm,
     )
     train_cfg = TrainConfig(
         seed=args.seed,

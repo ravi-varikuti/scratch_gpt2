@@ -10,7 +10,12 @@ from model import gpt_forward
 # -----------------------
 # Weight decay mask
 # -----------------------
-_NO_DECAY_KEYS = {"b1", "b2", "gamma1", "beta1", "gamma2", "beta2", "final_gamma", "final_beta"}
+_NO_DECAY_KEYS = {
+    "b1", "b2",
+    "gamma1", "beta1", "gamma2", "beta2",
+    "final_gamma", "final_beta",
+    "q_gamma", "k_gamma",
+}
 
 
 def make_weight_decay_mask(params):
