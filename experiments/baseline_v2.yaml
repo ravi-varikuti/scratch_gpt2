@@ -1,0 +1,15 @@
+# Baseline v2 (Ratcheted winner from Round 1: val_loss 3.4880 vs 3.7009)
+# Modern Mini-Llama stack (~51M params): RMSNorm + RoPE + SwiGLU + QK-Norm @ lr=1e-3
+base: baseline.yaml
+group: round2
+run_name: baseline_v2
+
+model:
+  use_rmsnorm: true
+  use_rope: true
+  use_swiglu: true
+  use_qk_norm: true
+  hidden_dim: 1408   # ~8/3 * 512 (iso-param with GPT-2 2048 GELU)
+
+train:
+  learning_rate: 1.0e-3

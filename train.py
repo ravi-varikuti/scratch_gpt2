@@ -68,6 +68,7 @@ def parse_args():
     p.add_argument("--ckpt_dir", type=str, default=None)
     p.add_argument("--resume", action="store_true")
     p.add_argument("--project", type=str, default=None)
+    p.add_argument("--group", type=str, default=None)
     p.add_argument("--run_name", type=str, default=None)
     p.add_argument("--no_wandb", action="store_true")
 
@@ -132,17 +133,18 @@ def resolve_configs(args):
 
     run_name = args.run_name or exp.get("run_name")
     project = args.project or exp.get("project", "jax-gpt-ablations")
+    group = args.group or exp.get("group")
     data_dir = args.data_dir or exp.get("data_dir", "data/local")
     default_ckpt = os.path.join("checkpoints", run_name or "default")
     ckpt_dir = args.ckpt_dir or exp.get("ckpt_dir", default_ckpt)
-    return model_cfg, train_cfg, run_name, project, data_dir, ckpt_dir
+    return model_cfg, train_cfg, run_name, project, group, data_dir, ckpt_dir
 
 
 def main():
     args = parse_args()
     setup_distributed()
 
-    model_cfg, train_cfg, run_name, project, data_dir, ckpt_dir = resolve_configs(args)
+    model_cfg, train_cfg, run_name, project, group, data_dir, ckpt_dir = resolve_configs(args)
 
     is_main = jax.process_index() == 0
     num_devices = jax.device_count()
@@ -239,6 +241,7 @@ def main():
 
         wandb_run = wandb.init(
             project=project,
+            group=group,
             name=run_name,
             config={
                 "model": model_cfg.__dict__,
