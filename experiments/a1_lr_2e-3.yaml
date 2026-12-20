@@ -1,0 +1,4 @@
+base: baseline.yaml
+run_name: a1_lr_2e-3
+train:
+  learning_rate: 2.0e-3

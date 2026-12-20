@@ -1,0 +1,4 @@
+base: baseline.yaml
+run_name: a3_beta2_0999
+train:
+  beta2: 0.999

@@ -1,0 +1,4 @@
+base: baseline.yaml
+run_name: a4_no_res_init
+model:
+  use_residual_init: false

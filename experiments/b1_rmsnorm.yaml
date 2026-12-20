@@ -1,0 +1,4 @@
+base: baseline.yaml
+run_name: b1_rmsnorm
+model:
+  use_rmsnorm: true

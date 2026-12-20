@@ -22,7 +22,7 @@ import jax
 import jax.numpy as jnp
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
-from config import GPTConfig, TrainConfig
+from config import GPTConfig, TrainConfig, load_experiment_yaml
 from data import ShardedTokenLoader
 from model import count_params, init_gpt_params
 from optim import build_optimizer, init_loss_scaler, loss_fn, make_train_step
@@ -60,22 +60,25 @@ def load_checkpoint(path: str, replicated_sharding):
 
 def parse_args():
     p = argparse.ArgumentParser(description="Pure-JAX GPT Pretraining")
+    # Experiment YAML config (any CLI flag explicitly passed overrides the YAML)
+    p.add_argument("--config", type=str, default=None, help="Path to experiment YAML (e.g. experiments/b5_mini_llama.yaml)")
+
     # Data & I/O
-    p.add_argument("--data_dir", type=str, default="data/local")
-    p.add_argument("--ckpt_dir", type=str, default="checkpoints")
+    p.add_argument("--data_dir", type=str, default=None)
+    p.add_argument("--ckpt_dir", type=str, default=None)
     p.add_argument("--resume", action="store_true")
-    p.add_argument("--project", type=str, default="jax-gpt-ablations")
+    p.add_argument("--project", type=str, default=None)
     p.add_argument("--run_name", type=str, default=None)
     p.add_argument("--no_wandb", action="store_true")
 
     # Model (GPTConfig)
-    p.add_argument("--vocab_size", type=int, default=50304)
-    p.add_argument("--seq_len", type=int, default=512)
-    p.add_argument("--d_model", type=int, default=512)
-    p.add_argument("--hidden_dim", type=int, default=2048)
-    p.add_argument("--num_heads", type=int, default=8)
-    p.add_argument("--n_layers", type=int, default=8)
-    p.add_argument("--dtype", choices=["float32", "float16", "bfloat16"], default="float16")
+    p.add_argument("--vocab_size", type=int, default=None)
+    p.add_argument("--seq_len", type=int, default=None)
+    p.add_argument("--d_model", type=int, default=None)
+    p.add_argument("--hidden_dim", type=int, default=None)
+    p.add_argument("--num_heads", type=int, default=None)
+    p.add_argument("--n_layers", type=int, default=None)
+    p.add_argument("--dtype", choices=["float32", "float16", "bfloat16"], default=None)
     p.add_argument("--no_residual_init", action="store_true")
     p.add_argument("--use_remat", action="store_true")
     p.add_argument("--use_rmsnorm", action="store_true")
@@ -84,67 +87,71 @@ def parse_args():
     p.add_argument("--use_qk_norm", action="store_true")
 
     # Training (TrainConfig)
-    p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--micro_batch_size", type=int, default=16, help="Global microbatch across ALL GPUs")
-    p.add_argument("--grad_accum_steps", type=int, default=4)
-    p.add_argument("--max_steps", type=int, default=10_000)
-    p.add_argument("--warmup_steps", type=int, default=200)
-    p.add_argument("--learning_rate", type=float, default=3e-4)
-    p.add_argument("--min_lr_ratio", type=float, default=0.1)
-    p.add_argument("--weight_decay", type=float, default=0.1)
-    p.add_argument("--beta1", type=float, default=0.9)
-    p.add_argument("--beta2", type=float, default=0.95)
-    p.add_argument("--grad_clip", type=float, default=1.0)
-    p.add_argument("--log_every", type=int, default=10)
-    p.add_argument("--val_every", type=int, default=100)
-    p.add_argument("--val_batches", type=int, default=10)
+    p.add_argument("--seed", type=int, default=None)
+    p.add_argument("--micro_batch_size", type=int, default=None, help="Global microbatch across ALL GPUs")
+    p.add_argument("--grad_accum_steps", type=int, default=None)
+    p.add_argument("--max_steps", type=int, default=None)
+    p.add_argument("--warmup_steps", type=int, default=None)
+    p.add_argument("--learning_rate", type=float, default=None)
+    p.add_argument("--min_lr_ratio", type=float, default=None)
+    p.add_argument("--weight_decay", type=float, default=None)
+    p.add_argument("--beta1", type=float, default=None)
+    p.add_argument("--beta2", type=float, default=None)
+    p.add_argument("--grad_clip", type=float, default=None)
+    p.add_argument("--log_every", type=int, default=None)
+    p.add_argument("--val_every", type=int, default=None)
+    p.add_argument("--val_batches", type=int, default=None)
     return p.parse_args()
+
+
+def resolve_configs(args):
+    """Merge dataclass defaults <- optional YAML config <- explicit CLI overrides."""
+    exp = load_experiment_yaml(args.config) if args.config else {}
+
+    model_kwargs = dict(exp.get("model", {}))
+    for k in ("vocab_size", "seq_len", "d_model", "hidden_dim", "num_heads", "n_layers", "dtype"):
+        if getattr(args, k) is not None:
+            model_kwargs[k] = getattr(args, k)
+    if args.no_residual_init:
+        model_kwargs["use_residual_init"] = False
+    for flag in ("use_remat", "use_rmsnorm", "use_rope", "use_swiglu", "use_qk_norm"):
+        if getattr(args, flag):
+            model_kwargs[flag] = True
+
+    train_kwargs = dict(exp.get("train", {}))
+    for k in (
+        "seed", "micro_batch_size", "grad_accum_steps", "max_steps", "warmup_steps",
+        "learning_rate", "min_lr_ratio", "weight_decay", "beta1", "beta2",
+        "grad_clip", "log_every", "val_every", "val_batches",
+    ):
+        if getattr(args, k) is not None:
+            train_kwargs[k] = getattr(args, k)
+
+    model_cfg = GPTConfig(**model_kwargs)
+    train_cfg = TrainConfig(**train_kwargs)
+
+    run_name = args.run_name or exp.get("run_name")
+    project = args.project or exp.get("project", "jax-gpt-ablations")
+    data_dir = args.data_dir or exp.get("data_dir", "data/local")
+    default_ckpt = os.path.join("checkpoints", run_name or "default")
+    ckpt_dir = args.ckpt_dir or exp.get("ckpt_dir", default_ckpt)
+    return model_cfg, train_cfg, run_name, project, data_dir, ckpt_dir
 
 
 def main():
     args = parse_args()
     setup_distributed()
 
+    model_cfg, train_cfg, run_name, project, data_dir, ckpt_dir = resolve_configs(args)
+
     is_main = jax.process_index() == 0
     num_devices = jax.device_count()
     num_hosts = jax.process_count()
 
-    assert args.micro_batch_size % num_devices == 0, (
-        f"micro_batch_size ({args.micro_batch_size}) must be divisible by total GPUs ({num_devices})"
+    assert train_cfg.micro_batch_size % num_devices == 0, (
+        f"micro_batch_size ({train_cfg.micro_batch_size}) must be divisible by total GPUs ({num_devices})"
     )
-    local_micro_B = args.micro_batch_size // num_hosts
-
-    model_cfg = GPTConfig(
-        vocab_size=args.vocab_size,
-        seq_len=args.seq_len,
-        d_model=args.d_model,
-        hidden_dim=args.hidden_dim,
-        num_heads=args.num_heads,
-        n_layers=args.n_layers,
-        dtype=args.dtype,
-        use_residual_init=not args.no_residual_init,
-        use_remat=args.use_remat,
-        use_rmsnorm=args.use_rmsnorm,
-        use_rope=args.use_rope,
-        use_swiglu=args.use_swiglu,
-        use_qk_norm=args.use_qk_norm,
-    )
-    train_cfg = TrainConfig(
-        seed=args.seed,
-        micro_batch_size=args.micro_batch_size,
-        grad_accum_steps=args.grad_accum_steps,
-        max_steps=args.max_steps,
-        warmup_steps=args.warmup_steps,
-        learning_rate=args.learning_rate,
-        min_lr_ratio=args.min_lr_ratio,
-        weight_decay=args.weight_decay,
-        beta1=args.beta1,
-        beta2=args.beta2,
-        grad_clip=args.grad_clip,
-        log_every=args.log_every,
-        val_every=args.val_every,
-        val_batches=args.val_batches,
-    )
+    local_micro_B = train_cfg.micro_batch_size // num_hosts
 
     # -----------------------
     # Modern JAX SPMD Sharding (Data Parallelism)
@@ -165,7 +172,7 @@ def main():
     opt_state = jax.device_put(tx.init(params), replicated)
     scaler = jax.device_put(init_loss_scaler(model_cfg, train_cfg), replicated)
 
-    ckpt_path = os.path.join(args.ckpt_dir, "latest.pkl")
+    ckpt_path = os.path.join(ckpt_dir, "latest.pkl")
     start_step = 0
     if args.resume and os.path.exists(ckpt_path):
         start_step, params, opt_state, scaler = load_checkpoint(ckpt_path, replicated)
@@ -203,7 +210,7 @@ def main():
     # Data loaders
     # -----------------------
     train_loader = ShardedTokenLoader(
-        data_dir=args.data_dir,
+        data_dir=data_dir,
         split="train",
         seq_len=model_cfg.seq_len,
         local_micro_batch_size=local_micro_B,
@@ -213,7 +220,7 @@ def main():
         process_count=num_hosts,
     )
     val_loader = ShardedTokenLoader(
-        data_dir=args.data_dir,
+        data_dir=data_dir,
         split="val",
         seq_len=model_cfg.seq_len,
         local_micro_batch_size=local_micro_B,
@@ -231,8 +238,8 @@ def main():
         import wandb
 
         wandb_run = wandb.init(
-            project=args.project,
-            name=args.run_name,
+            project=project,
+            name=run_name,
             config={
                 "model": model_cfg.__dict__,
                 "train": train_cfg.__dict__,
@@ -305,6 +312,9 @@ def main():
                 if wandb_run is not None:
                     wandb_run.log({"val/loss": val_loss}, step=step)
                 save_checkpoint(ckpt_path, step + 1, params, opt_state, scaler)
+            # Exclude eval/checkpoint time from training tok/s measurement
+            t0 = time.perf_counter()
+            steps_since_log = 0
 
     if is_main:
         save_checkpoint(ckpt_path, train_cfg.max_steps, params, opt_state, scaler)

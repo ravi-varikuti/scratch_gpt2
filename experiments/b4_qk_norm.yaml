@@ -1,0 +1,4 @@
+base: baseline.yaml
+run_name: b4_qk_norm
+model:
+  use_qk_norm: true

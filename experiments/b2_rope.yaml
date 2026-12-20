@@ -1,0 +1,4 @@
+base: baseline.yaml
+run_name: b2_rope
+model:
+  use_rope: true

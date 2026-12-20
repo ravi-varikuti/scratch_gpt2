@@ -1,4 +1,6 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
+import os
+import yaml
 import jax.numpy as jnp
 
 
@@ -74,3 +76,45 @@ class TrainConfig:
     log_every: int = 10
     val_every: int = 100
     val_batches: int = 10
+
+
+def _deep_merge(base: dict, override: dict) -> dict:
+    out = dict(base)
+    for k, v in override.items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _deep_merge(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
+def _validate_fields(section: dict, cls, section_name: str):
+    valid = {f.name for f in fields(cls)}
+    unknown = set(section.keys()) - valid
+    if unknown:
+        raise ValueError(f"Unknown key(s) in '{section_name}': {sorted(unknown)}")
+
+
+def load_experiment_yaml(path: str) -> dict:
+    """
+    Loads an experiment YAML file, resolving optional `base: <other.yaml>`
+    inheritance relative to the file's directory, and validates all `model` /
+    `train` keys against `GPTConfig` and `TrainConfig` so typos fail loudly.
+    """
+    with open(path, "r", encoding="utf-8") as f:
+        cfg = yaml.safe_load(f) or {}
+
+    base_name = cfg.pop("base", None)
+    if base_name is not None:
+        base_path = os.path.join(os.path.dirname(path), base_name)
+        cfg = _deep_merge(load_experiment_yaml(base_path), cfg)
+
+    _validate_fields(cfg.get("model", {}), GPTConfig, "model")
+    _validate_fields(cfg.get("train", {}), TrainConfig, "train")
+
+    # Expand $USER / ~ in paths
+    for key in ("data_dir", "ckpt_dir"):
+        if key in cfg and isinstance(cfg[key], str):
+            cfg[key] = os.path.expanduser(os.path.expandvars(cfg[key]))
+
+    return cfg

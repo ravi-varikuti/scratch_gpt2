@@ -1,0 +1,35 @@
+# Baseline: Vanilla GPT-2 (~51M params), 1B tokens (15,000 steps x 65,536 tok/step)
+project: jax-gpt-ablations
+run_name: baseline_v100_fp16
+data_dir: /scratch/$USER/my_llm_data/fineweb_edu
+
+model:
+  vocab_size: 50304
+  seq_len: 512
+  d_model: 512
+  hidden_dim: 2048
+  num_heads: 8
+  n_layers: 8
+  dtype: float16
+  use_residual_init: true
+  use_remat: false
+  use_rmsnorm: false
+  use_rope: false
+  use_swiglu: false
+  use_qk_norm: false
+
+train:
+  seed: 0
+  micro_batch_size: 32   # 16/GPU on 2x V100
+  grad_accum_steps: 4    # 32 * 4 * 512 = 65,536 tokens/step
+  max_steps: 15000
+  warmup_steps: 200
+  learning_rate: 3.0e-4
+  min_lr_ratio: 0.1
+  weight_decay: 0.1
+  beta1: 0.9
+  beta2: 0.95
+  grad_clip: 1.0
+  log_every: 10
+  val_every: 250
+  val_batches: 10

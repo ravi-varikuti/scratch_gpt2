@@ -1,0 +1,4 @@
+base: baseline.yaml
+run_name: a2_wd_0
+train:
+  weight_decay: 0.0

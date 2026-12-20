@@ -1,0 +1,8 @@
+base: baseline.yaml
+run_name: b5_mini_llama
+model:
+  use_rmsnorm: true
+  use_rope: true
+  use_swiglu: true
+  use_qk_norm: true
+  hidden_dim: 1408   # iso-param with GPT-2 2048 GELU MLP

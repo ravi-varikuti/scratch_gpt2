@@ -1,0 +1,4 @@
+base: baseline.yaml
+run_name: a3_no_warmup
+train:
+  warmup_steps: 0

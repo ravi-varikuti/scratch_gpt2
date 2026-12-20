@@ -1,0 +1,4 @@
+base: b5_mini_llama.yaml
+run_name: b6_mini_llama_lr1e-3
+train:
+  learning_rate: 1.0e-3
