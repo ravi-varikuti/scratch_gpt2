@@ -1,0 +1,37 @@
+#!/bin/bash
+#SBATCH --job-name=gpt_v100_mn
+#SBATCH --nodes=2
+#SBATCH --ntasks-per-node=1
+#SBATCH --cpus-per-task=8
+#SBATCH --gres=gpu:v100:2
+#SBATCH --mem=64G
+#SBATCH --time=06:00:00
+#SBATCH --output=logs/%x_%j.out
+
+set -euo pipefail
+mkdir -p logs
+
+# Activate your conda/venv environment on Palmetto:
+# module load cuda/12.3
+# source activate jax_llm
+
+DATA_DIR="/scratch/$USER/my_llm_data/fineweb_edu"
+CKPT_DIR="/scratch/$USER/my_llm_ckpts/${SLURM_JOB_NAME}_${SLURM_JOB_ID}"
+
+# 2 nodes x 2 V100s = 4 GPUs total.
+# `srun` launches 1 Python process per node; train.py calls `jax.distributed.initialize()` automatically.
+srun python train.py \
+    --data_dir "$DATA_DIR" \
+    --ckpt_dir "$CKPT_DIR" \
+    --dtype float16 \
+    --n_layers 12 \
+    --d_model 768 \
+    --hidden_dim 3072 \
+    --num_heads 12 \
+    --seq_len 512 \
+    --micro_batch_size 64 \
+    --grad_accum_steps 4 \
+    --learning_rate 3e-4 \
+    --weight_decay 0.1 \
+    --max_steps 20000 \
+    --run_name "gpt124m_2node_v100"

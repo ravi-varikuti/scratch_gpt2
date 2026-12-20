@@ -1,0 +1,26 @@
+#!/bin/bash
+#SBATCH --job-name=prep_fineweb
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=8
+#SBATCH --mem=32G
+#SBATCH --time=02:00:00
+#SBATCH --output=logs/%x_%j.out
+
+set -euo pipefail
+mkdir -p logs
+
+# Keep HuggingFace cache off /home (small quota on Palmetto)
+export HF_HOME="/scratch/$USER/hf_cache"
+mkdir -p "$HF_HOME"
+
+# Activate your conda/venv environment on Palmetto:
+# module load anaconda3
+# source activate jax_llm
+
+OUT_DIR="/scratch/$USER/my_llm_data/fineweb_edu"
+python prepare_data.py \
+    --dataset fineweb_edu \
+    --out_dir "$OUT_DIR" \
+    --shard_size 100000000 \
+    --max_tokens 2000000000
