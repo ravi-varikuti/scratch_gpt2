@@ -27,5 +27,5 @@ conda activate jax-ai-stack
 EXP_NAME=$(basename "$CONFIG_PATH" .yaml)
 CKPT_DIR="/scratch/$USER/my_llm_ckpts/${EXP_NAME}_${SLURM_JOB_ID}"
 
-echo "Running config: $CONFIG_PATH | ckpt: $CKPT_DIR"
-python train.py --config "$CONFIG_PATH" --ckpt_dir "$CKPT_DIR" "$@"
+echo "Running config: $CONFIG_PATH | ckpt: $CKPT_DIR | nodes=${SLURM_NNODES:-1} ntasks=${SLURM_NTASKS:-1}"
+srun python train.py --config "$CONFIG_PATH" --ckpt_dir "$CKPT_DIR" "$@"
