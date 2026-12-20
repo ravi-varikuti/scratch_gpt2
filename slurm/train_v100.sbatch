@@ -11,9 +11,10 @@
 set -euo pipefail
 mkdir -p logs
 
-# Activate your conda/venv environment on Palmetto:
-# module load cuda/12.3
-# source activate jax_llm
+# Activate conda environment on Palmetto
+module load anaconda3 2>/dev/null || true
+source "$(conda info --base)/etc/profile.d/conda.sh"
+conda activate jax-ai-stack
 
 # Optional: avoid XLA pre-allocating 90% VRAM if debugging
 # export XLA_PYTHON_CLIENT_PREALLOCATE=false

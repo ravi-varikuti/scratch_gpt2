@@ -11,9 +11,10 @@
 set -euo pipefail
 mkdir -p logs
 
-# Activate your conda/venv environment on Palmetto:
-# module load cuda/12.3
-# source activate jax_llm
+# Activate conda environment on Palmetto
+module load anaconda3 2>/dev/null || true
+source "$(conda info --base)/etc/profile.d/conda.sh"
+conda activate jax-ai-stack
 
 DATA_DIR="/scratch/$USER/my_llm_data/fineweb_edu"
 CKPT_DIR="/scratch/$USER/my_llm_ckpts/${SLURM_JOB_NAME}_${SLURM_JOB_ID}"
