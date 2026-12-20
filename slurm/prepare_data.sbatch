@@ -2,7 +2,7 @@
 #SBATCH --job-name=prep_fineweb
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
-#SBATCH --cpus-per-task=8
+#SBATCH --cpus-per-task=16
 #SBATCH --mem=32G
 #SBATCH --time=02:00:00
 #SBATCH --output=logs/%x_%j.out
@@ -24,4 +24,5 @@ python prepare_data.py \
     --dataset fineweb_edu \
     --out_dir "$OUT_DIR" \
     --shard_size 100000000 \
-    --max_tokens 2000000000
+    --max_tokens 0 \
+    --num_threads "${SLURM_CPUS_PER_TASK:-16}"
