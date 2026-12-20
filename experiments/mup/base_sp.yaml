@@ -1,0 +1,13 @@
+# Base for Standard Parameterization (SP) width-scaling LR transfer test
+base: ../baseline_v2.yaml
+group: mup_sp
+run_name: sp_base
+
+model:
+  n_layers: 6
+  use_mup: false
+
+train:
+  max_steps: 3000
+  warmup_steps: 100
+  val_every: 250

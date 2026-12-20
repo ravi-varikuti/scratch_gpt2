@@ -1,0 +1,6 @@
+base: base_sp.yaml
+run_name: sp_d512
+model:
+  d_model: 512
+  num_heads: 8
+  hidden_dim: 1408

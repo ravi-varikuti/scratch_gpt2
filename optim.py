@@ -17,17 +17,18 @@ _NO_DECAY_KEYS = {
     "q_gamma", "k_gamma",
 }
 
+_HIDDEN_MATRIX_KEYS = {"Wq", "Wk", "Wv", "Wo", "W1", "W2", "W_gate", "W_up", "W_down"}
+
 
 def make_weight_decay_mask(params):
     """
     Returns a boolean pytree matching `params`: True where AdamW weight decay
     should apply (2D weight matrices & embeddings), False for biases and
-    LayerNorm gains/betas.
+    LayerNorm/RMSNorm gains/betas.
 
     NOTE: Why check key names instead of `arr.ndim >= 2`?
     Because `params["blocks"]` was stacked with `jax.vmap`, even 1D biases and
-    LayerNorm vectors like `b1` have shape `(n_layers, hidden_dim)` -> `ndim == 2`!
-    Checking key names avoids accidentally decaying biases and norms.
+    norm vectors like `b1` have shape `(n_layers, hidden_dim)` -> `ndim == 2`!
     """
     def _should_decay(path, _leaf):
         leaf_key = path[-1].key
@@ -36,31 +37,73 @@ def make_weight_decay_mask(params):
     return jax.tree_util.tree_map_with_path(_should_decay, params)
 
 
+def make_mup_param_labels(params):
+    """
+    Partitions `params` into two groups for `optax.multi_transform` under muP:
+      - "hidden": 2D hidden matrices inside transformer blocks -> LR = base_lr / width_mult
+      - "base":   embeddings + 1D norms/biases                 -> LR = base_lr
+    """
+    def _label(path, _leaf):
+        leaf_key = path[-1].key
+        return "hidden" if leaf_key in _HIDDEN_MATRIX_KEYS else "base"
+
+    return jax.tree_util.tree_map_with_path(_label, params)
+
+
 # -----------------------
 # Optimizer & LR schedule
 # -----------------------
-def build_optimizer(train_cfg: TrainConfig):
+def build_optimizer(train_cfg: TrainConfig, model_cfg: GPTConfig | None = None):
     """
     Builds: global-norm grad clipping -> decoupled AdamW with cosine warmup.
-    Returns `(tx, lr_schedule)` so we can log the current LR cleanly.
+    When `model_cfg.use_mup=True`, uses `optax.multi_transform` to scale hidden
+    matrix LR by `1 / width_mult` (and hidden WD by `width_mult` to keep effective
+    decay `lr * wd` invariant across widths).
+    Returns `(tx, lr_schedule)` so we can log the current base LR cleanly.
     """
+    decay_steps = max(train_cfg.max_steps, train_cfg.warmup_steps + 1)
     lr_schedule = optax.warmup_cosine_decay_schedule(
         init_value=0.0,
         peak_value=train_cfg.learning_rate,
         warmup_steps=train_cfg.warmup_steps,
-        decay_steps=max(train_cfg.max_steps, train_cfg.warmup_steps + 1),
+        decay_steps=decay_steps,
         end_value=train_cfg.learning_rate * train_cfg.min_lr_ratio,
     )
 
-    tx = optax.chain(
-        optax.clip_by_global_norm(train_cfg.grad_clip),
-        optax.adamw(
+    if model_cfg is not None and model_cfg.use_mup and model_cfg.mup_width_mult != 1.0:
+        m = model_cfg.mup_width_mult
+        hidden_lr_schedule = lambda step: lr_schedule(step) / m
+        adam_opt = optax.multi_transform(
+            transforms={
+                "base": optax.adamw(
+                    learning_rate=lr_schedule,
+                    b1=train_cfg.beta1,
+                    b2=train_cfg.beta2,
+                    weight_decay=train_cfg.weight_decay,
+                    mask=make_weight_decay_mask,
+                ),
+                "hidden": optax.adamw(
+                    learning_rate=hidden_lr_schedule,
+                    b1=train_cfg.beta1,
+                    b2=train_cfg.beta2,
+                    weight_decay=train_cfg.weight_decay * m,
+                    mask=make_weight_decay_mask,
+                ),
+            },
+            param_labels=make_mup_param_labels,
+        )
+    else:
+        adam_opt = optax.adamw(
             learning_rate=lr_schedule,
             b1=train_cfg.beta1,
             b2=train_cfg.beta2,
             weight_decay=train_cfg.weight_decay,
             mask=make_weight_decay_mask,
-        ),
+        )
+
+    tx = optax.chain(
+        optax.clip_by_global_norm(train_cfg.grad_clip),
+        adam_opt,
     )
     return tx, lr_schedule
 

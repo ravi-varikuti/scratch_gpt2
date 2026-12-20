@@ -1,0 +1,8 @@
+# Base for muP width-scaling LR transfer test (mup_base_width=256)
+base: base_sp.yaml
+group: mup_transfer
+run_name: mup_base
+
+model:
+  use_mup: true
+  mup_base_width: 256

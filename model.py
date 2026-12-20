@@ -84,13 +84,15 @@ def init_linear(key, in_dim, out_dim, scale=0.02):
 
 def init_block_params(key, cfg: GPTConfig):
     keys = jax.random.split(key, 7)
-    res_scale = 0.02 / math.sqrt(2.0 * cfg.n_layers) if cfg.use_residual_init else 0.02
+    # Under muP, hidden matrix init std scales as 1 / sqrt(width_mult)
+    base_scale = 0.02 / math.sqrt(cfg.mup_width_mult)
+    res_scale = base_scale / math.sqrt(2.0 * cfg.n_layers) if cfg.use_residual_init else base_scale
     head_dim = cfg.d_model // cfg.num_heads
 
     block = {
-        "Wq": init_linear(keys[0], cfg.d_model, cfg.d_model),
-        "Wk": init_linear(keys[1], cfg.d_model, cfg.d_model),
-        "Wv": init_linear(keys[2], cfg.d_model, cfg.d_model),
+        "Wq": init_linear(keys[0], cfg.d_model, cfg.d_model, scale=base_scale),
+        "Wk": init_linear(keys[1], cfg.d_model, cfg.d_model, scale=base_scale),
+        "Wv": init_linear(keys[2], cfg.d_model, cfg.d_model, scale=base_scale),
         "Wo": init_linear(keys[3], cfg.d_model, cfg.d_model, scale=res_scale),
         "gamma1": jnp.ones((cfg.d_model,), dtype=jnp.float32),
         "gamma2": jnp.ones((cfg.d_model,), dtype=jnp.float32),
@@ -105,11 +107,11 @@ def init_block_params(key, cfg: GPTConfig):
         block["k_gamma"] = jnp.ones((head_dim,), dtype=jnp.float32)
 
     if cfg.use_swiglu:
-        block["W_gate"] = init_linear(keys[4], cfg.d_model, cfg.hidden_dim)
-        block["W_up"] = init_linear(keys[5], cfg.d_model, cfg.hidden_dim)
+        block["W_gate"] = init_linear(keys[4], cfg.d_model, cfg.hidden_dim, scale=base_scale)
+        block["W_up"] = init_linear(keys[5], cfg.d_model, cfg.hidden_dim, scale=base_scale)
         block["W_down"] = init_linear(keys[6], cfg.hidden_dim, cfg.d_model, scale=res_scale)
     else:
-        block["W1"] = init_linear(keys[4], cfg.d_model, cfg.hidden_dim)
+        block["W1"] = init_linear(keys[4], cfg.d_model, cfg.hidden_dim, scale=base_scale)
         block["b1"] = jnp.zeros((cfg.hidden_dim,), dtype=jnp.float32)
         block["W2"] = init_linear(keys[5], cfg.hidden_dim, cfg.d_model, scale=res_scale)
         block["b2"] = jnp.zeros((cfg.d_model,), dtype=jnp.float32)
@@ -142,6 +144,12 @@ def count_params(params) -> int:
     return sum(x.size for x in jax.tree_util.tree_leaves(params))
 
 
+def count_non_emb_params(params) -> int:
+    """Parameter count excluding token & position embeddings (standard for Chinchilla 6*N*D FLOPs)."""
+    emb_params = params["tok_emb"].size + (params["pos_emb"].size if "pos_emb" in params else 0)
+    return count_params(params) - emb_params
+
+
 # -----------------------
 # Transformer forward
 # -----------------------
@@ -166,8 +174,9 @@ def mha(x, p, cfg: GPTConfig, rope_freqs=None):
         Q = apply_rope(Q, cos, sin)
         K = apply_rope(K, cos, sin)
 
-    # Attention logits & softmax in float32 to prevent FP16 overflow/underflow
-    scale = 1.0 / math.sqrt(Dh)
+    # Attention logits & softmax in float32 to prevent FP16 overflow/underflow.
+    # Under muP, attention scales by 1 / Dh (instead of 1 / sqrt(Dh)).
+    scale = (1.0 / Dh) if cfg.use_mup else (1.0 / math.sqrt(Dh))
     scores = jnp.einsum("bhtd,bhsd->bhts", Q.astype(jnp.float32), K.astype(jnp.float32)) * scale
 
     mask = jnp.tril(jnp.ones((T, T), dtype=bool))[None, None, :, :]
@@ -222,8 +231,9 @@ def gpt_forward(params, idx, cfg: GPTConfig):
     x, _ = jax.lax.scan(scan_fn, x, p["blocks"])
 
     x = apply_norm(x, p["final_gamma"], p.get("final_beta"), cfg.use_rmsnorm)
-    # Output projection in float32 so softmax cross-entropy is numerically stable
-    logits = x.astype(jnp.float32) @ params["tok_emb"].T
+    # Output projection in float32 so softmax cross-entropy is numerically stable.
+    # Under muP, output logits are divided by width_mult so logits stay O(1) as width grows.
+    logits = (x.astype(jnp.float32) @ params["tok_emb"].T) / cfg.mup_width_mult
     return logits
 
 

@@ -1,0 +1,6 @@
+base: base_mup.yaml
+run_name: mup_d512
+model:
+  d_model: 512
+  num_heads: 8
+  hidden_dim: 1408

@@ -1,0 +1,17 @@
+# Chinchilla Scaling Law: ~51M total (~25M non-emb) Mini-Llama + muP
+base: ../baseline_v2.yaml
+group: chinchilla_scaling
+run_name: scale_51m
+
+model:
+  n_layers: 8
+  d_model: 512
+  num_heads: 8
+  hidden_dim: 1408
+  use_mup: true
+  mup_base_width: 256
+
+train:
+  learning_rate: 2.0e-3
+  max_steps: 20000    # ~1.31B tokens
+  val_every: 250

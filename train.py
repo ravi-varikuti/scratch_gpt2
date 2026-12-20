@@ -24,7 +24,7 @@ from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
 from config import GPTConfig, TrainConfig, load_experiment_yaml
 from data import ShardedTokenLoader
-from model import count_params, init_gpt_params
+from model import count_non_emb_params, count_params, init_gpt_params
 from optim import build_optimizer, init_loss_scaler, loss_fn, make_train_step
 
 
@@ -86,6 +86,8 @@ def parse_args():
     p.add_argument("--use_rope", action="store_true")
     p.add_argument("--use_swiglu", action="store_true")
     p.add_argument("--use_qk_norm", action="store_true")
+    p.add_argument("--use_mup", action="store_true")
+    p.add_argument("--mup_base_width", type=int, default=None)
 
     # Training (TrainConfig)
     p.add_argument("--seed", type=int, default=None)
@@ -110,12 +112,12 @@ def resolve_configs(args):
     exp = load_experiment_yaml(args.config) if args.config else {}
 
     model_kwargs = dict(exp.get("model", {}))
-    for k in ("vocab_size", "seq_len", "d_model", "hidden_dim", "num_heads", "n_layers", "dtype"):
+    for k in ("vocab_size", "seq_len", "d_model", "hidden_dim", "num_heads", "n_layers", "dtype", "mup_base_width"):
         if getattr(args, k) is not None:
             model_kwargs[k] = getattr(args, k)
     if args.no_residual_init:
         model_kwargs["use_residual_init"] = False
-    for flag in ("use_remat", "use_rmsnorm", "use_rope", "use_swiglu", "use_qk_norm"):
+    for flag in ("use_remat", "use_rmsnorm", "use_rope", "use_swiglu", "use_qk_norm", "use_mup"):
         if getattr(args, flag):
             model_kwargs[flag] = True
 
@@ -170,7 +172,7 @@ def main():
     # -----------------------
     key = jax.random.PRNGKey(train_cfg.seed)
     params = jax.device_put(init_gpt_params(key, model_cfg), replicated)
-    tx, lr_schedule = build_optimizer(train_cfg)
+    tx, lr_schedule = build_optimizer(train_cfg, model_cfg)
     opt_state = jax.device_put(tx.init(params), replicated)
     scaler = jax.device_put(init_loss_scaler(model_cfg, train_cfg), replicated)
 
@@ -181,12 +183,14 @@ def main():
         if is_main:
             print(f"Resumed from {ckpt_path} at step {start_step}")
 
+    total_params = count_params(params)
+    non_emb_params = count_non_emb_params(params)
     tokens_per_step = train_cfg.micro_batch_size * train_cfg.grad_accum_steps * model_cfg.seq_len
     if is_main:
         print(
             f"Devices: {num_devices} ({num_hosts} host(s)) | "
-            f"Params: {count_params(params):,} | "
-            f"dtype: {model_cfg.dtype} | "
+            f"Params: {total_params:,} (non-emb: {non_emb_params:,}) | "
+            f"dtype: {model_cfg.dtype} | muP: {model_cfg.use_mup} (m={model_cfg.mup_width_mult:.2f}) | "
             f"tokens/step: {tokens_per_step:,}"
         )
 
@@ -248,7 +252,8 @@ def main():
                 "train": train_cfg.__dict__,
                 "num_devices": num_devices,
                 "tokens_per_step": tokens_per_step,
-                "param_count": count_params(params),
+                "param_count": total_params,
+                "non_emb_params": non_emb_params,
             },
         )
 
@@ -287,6 +292,7 @@ def main():
                     f"{tok_s:,.0f} tok/s ({ms_step:.1f} ms/step)"
                 )
                 if wandb_run is not None:
+                    tokens_seen = (step + 1) * tokens_per_step
                     wandb_run.log(
                         {
                             "train/loss": loss_val,
@@ -296,7 +302,8 @@ def main():
                             "train/skipped": int(metrics["skipped"]),
                             "perf/tokens_per_sec": tok_s,
                             "perf/ms_per_step": ms_step,
-                            "tokens_seen": (step + 1) * tokens_per_step,
+                            "tokens_seen": tokens_seen,
+                            "flops": 6.0 * non_emb_params * tokens_seen,
                         },
                         step=step,
                     )
@@ -313,7 +320,15 @@ def main():
             if is_main:
                 print(f"--- step {step:6d} | val_loss {val_loss:.4f} ---")
                 if wandb_run is not None:
-                    wandb_run.log({"val/loss": val_loss}, step=step)
+                    tokens_seen = (step + 1) * tokens_per_step
+                    wandb_run.log(
+                        {
+                            "val/loss": val_loss,
+                            "tokens_seen": tokens_seen,
+                            "flops": 6.0 * non_emb_params * tokens_seen,
+                        },
+                        step=step,
+                    )
                 save_checkpoint(ckpt_path, step + 1, params, opt_state, scaler)
             # Exclude eval/checkpoint time from training tok/s measurement
             t0 = time.perf_counter()

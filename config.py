@@ -37,6 +37,15 @@ class GPTConfig:
     use_qk_norm: bool = False       # RMSNorm on Q and K before attention logits
     rope_theta: float = 10000.0     # RoPE base frequency
 
+    # Round 2: Maximal Update Parameterization (muP, Yang et al. 2022)
+    # Enables zero-shot LR transfer as d_model scales from mup_base_width upward.
+    use_mup: bool = False
+    mup_base_width: int = 256
+
+    @property
+    def mup_width_mult(self) -> float:
+        return (self.d_model / self.mup_base_width) if self.use_mup else 1.0
+
     @property
     def compute_dtype(self) -> jnp.dtype:
         return {

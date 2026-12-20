@@ -1,0 +1,10 @@
+base: base_mup.yaml
+run_name: mup_d1024
+model:
+  d_model: 1024
+  num_heads: 16
+  hidden_dim: 2816
+  use_remat: true
+train:
+  micro_batch_size: 16   # 8/GPU on 2x V100 -> same 65,536 tok/step with accum=8
+  grad_accum_steps: 8
