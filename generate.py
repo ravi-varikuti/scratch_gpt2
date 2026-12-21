@@ -131,48 +131,69 @@ def sample_token(key, logits, temperature: float, top_k: int):
 
 def generate(params, cfg: GPTConfig, prompt: str, max_new_tokens: int, temperature: float, top_k: int, seed: int):
     enc = tiktoken.get_encoding("gpt2")
+    eot = enc._special_tokens["<|endoftext|>"]
     prompt_ids = enc.encode_ordinary(prompt)
     if not prompt_ids:
-        prompt_ids = [enc._special_tokens["<|endoftext|>"]]
+        prompt_ids = [eot]
 
-    max_len = min(cfg.seq_len, len(prompt_ids) + max_new_tokens)
+    prompt_len = len(prompt_ids)
+    n_gen = min(max_new_tokens, cfg.seq_len - prompt_len)
+    max_len = prompt_len + n_gen
+
     k_cache, v_cache = init_kv_cache(cfg, max_len)
     if cfg.use_rope:
         rope_cos, rope_sin = precompute_rope_freqs(max_len, cfg.d_model // cfg.num_heads, cfg.rope_theta)
     else:
         rope_cos = rope_sin = None
 
-    step_jit = jax.jit(
-        lambda p, tok, pos, kc, vc: cached_decode_step(p, tok, pos, kc, vc, rope_cos, rope_sin, cfg)
-    )
+    # 1. Prefill prompt inside a single jitted lax.scan (zero Python loop sync!)
+    @jax.jit
+    def prefill_fn(p, ids_arr, kc, vc):
+        def body(carry, item):
+            _, kc_c, vc_c = carry
+            pos, tid = item
+            logits, kc_c, vc_c = cached_decode_step(p, tid, pos, kc_c, vc_c, rope_cos, rope_sin, cfg)
+            return (logits, kc_c, vc_c), None
 
-    # 1. Prefill prompt tokens into KV-cache
-    logits = None
-    for pos, tid in enumerate(prompt_ids):
-        logits, k_cache, v_cache = step_jit(
-            params, jnp.array(tid, dtype=jnp.int32), jnp.array(pos, dtype=jnp.int32), k_cache, v_cache
+        init_logits = jnp.zeros((cfg.vocab_size,), dtype=jnp.float32)
+        (last_logits, kc, vc), _ = jax.lax.scan(
+            body, (init_logits, kc, vc), (jnp.arange(prompt_len, dtype=jnp.int32), ids_arr)
         )
+        return last_logits, kc, vc
 
-    # 2. Autoregressive decode
+    # 2. Full autoregressive decode inside ONE jitted lax.scan (zero GPU->CPU sync!)
+    @jax.jit
+    def decode_fn(p, first_logits, kc, vc, key):
+        def body(carry, pos):
+            logits, kc_c, vc_c, k = carry
+            k, subk = jax.random.split(k)
+            next_tok = sample_token(subk, logits, temperature, top_k)
+            next_logits, kc_c, vc_c = cached_decode_step(p, next_tok, pos, kc_c, vc_c, rope_cos, rope_sin, cfg)
+            return (next_logits, kc_c, vc_c, k), next_tok
+
+        positions = jnp.arange(prompt_len, prompt_len + n_gen, dtype=jnp.int32)
+        _, gen_tokens = jax.lax.scan(body, (first_logits, kc, vc, key), positions)
+        return gen_tokens
+
+    ids_arr = jnp.array(prompt_ids, dtype=jnp.int32)
+    last_logits, k_cache, v_cache = prefill_fn(params, ids_arr, k_cache, v_cache)
+    last_logits.block_until_ready()
+
+    # Warm up XLA compilation once, then time pure on-GPU decode throughput
     key = jax.random.PRNGKey(seed)
-    generated = []
+    gen_tokens = decode_fn(params, last_logits, k_cache, v_cache, key)
+    gen_tokens.block_until_ready()
+
     t0 = time.perf_counter()
-    for i in range(max_new_tokens):
-        pos = len(prompt_ids) + i
-        if pos >= max_len:
-            break
-        key, subkey = jax.random.split(key)
-        next_tok = sample_token(subkey, logits, temperature, top_k)
-        tok_int = int(next_tok)
-        generated.append(tok_int)
-        if tok_int == enc._special_tokens["<|endoftext|>"]:
-            break
-        logits, k_cache, v_cache = step_jit(
-            params, next_tok, jnp.array(pos, dtype=jnp.int32), k_cache, v_cache
-        )
+    gen_tokens = decode_fn(params, last_logits, k_cache, v_cache, key)
+    gen_tokens.block_until_ready()
     dt = time.perf_counter() - t0
-    text = enc.decode(prompt_ids + generated)
-    return text, len(generated), dt
+
+    tok_list = [int(t) for t in gen_tokens]
+    if eot in tok_list:
+        tok_list = tok_list[: tok_list.index(eot) + 1]
+    text = enc.decode(prompt_ids + tok_list)
+    return text, n_gen, dt
 
 
 def run_self_test():
