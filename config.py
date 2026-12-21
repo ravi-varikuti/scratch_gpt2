@@ -29,6 +29,7 @@ class GPTConfig:
     # Ablation & memory flags
     use_residual_init: bool = True  # Scale Wo & W2/W_down init by 1 / sqrt(2 * n_layers)
     use_remat: bool = False         # Gradient checkpointing per transformer block
+    use_flash_attn: bool = False    # cuDNN FlashAttention (A100/H100/H200 BF16/FP16 only)
 
     # Suite B: GPT-2 -> Modern LLM architecture ablations (all False = vanilla GPT-2)
     use_rmsnorm: bool = False       # LayerNorm -> RMSNorm

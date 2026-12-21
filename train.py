@@ -103,6 +103,7 @@ def parse_args():
     p.add_argument("--dtype", choices=["float32", "float16", "bfloat16"], default=None)
     p.add_argument("--no_residual_init", action="store_true")
     p.add_argument("--use_remat", action="store_true")
+    p.add_argument("--use_flash_attn", action="store_true")
     p.add_argument("--use_rmsnorm", action="store_true")
     p.add_argument("--use_rope", action="store_true")
     p.add_argument("--use_swiglu", action="store_true")
@@ -140,7 +141,7 @@ def resolve_configs(args):
             model_kwargs[k] = getattr(args, k)
     if args.no_residual_init:
         model_kwargs["use_residual_init"] = False
-    for flag in ("use_remat", "use_rmsnorm", "use_rope", "use_swiglu", "use_qk_norm", "use_mup"):
+    for flag in ("use_remat", "use_flash_attn", "use_rmsnorm", "use_rope", "use_swiglu", "use_qk_norm", "use_mup"):
         if getattr(args, flag):
             model_kwargs[flag] = True
 

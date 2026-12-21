@@ -177,16 +177,29 @@ def mha(x, p, cfg: GPTConfig, rope_freqs=None):
         Q = apply_rope(Q, cos, sin)
         K = apply_rope(K, cos, sin)
 
+    # Attention scale: under muP, scales as 1 / Dh (calibrated by 8.0 for Dh=64).
+    scale = (8.0 / Dh) if cfg.use_mup else (1.0 / math.sqrt(Dh))
+
+    if cfg.use_flash_attn:
+        # cuDNN FlashAttention expects (B, T, H, Dh) and supports GQA natively without repeat!
+        q_bthd = Q.transpose(0, 2, 1, 3)
+        k_bshd = K.transpose(0, 2, 1, 3)
+        v_bshd = V.transpose(0, 2, 1, 3)
+        context = jax.nn.dot_product_attention(
+            q_bthd, k_bshd, v_bshd,
+            scale=scale,
+            is_causal=True,
+            implementation="cudnn",
+        ).reshape(B, T, D)
+        return context @ p["Wo"]
+
     # GQA / MQA: repeat K and V heads across query groups when H_kv < H
     if H_kv != H:
         group_size = H // H_kv
         K = jnp.repeat(K, group_size, axis=1)
         V = jnp.repeat(V, group_size, axis=1)
 
-    # Attention logits & softmax in float32 to prevent FP16 overflow/underflow.
-    # Under muP, attention scales as 1 / Dh (calibrated by 8.0 so Dh=64 starts at
-    # standard 1 / sqrt(64) temperature and doesn't damp QK-Norm by 8x).
-    scale = (8.0 / Dh) if cfg.use_mup else (1.0 / math.sqrt(Dh))
+    # Standard einsum attention (float32 logits/softmax for V100 FP16 stability)
     scores = jnp.einsum("bhtd,bhsd->bhts", Q.astype(jnp.float32), K.astype(jnp.float32)) * scale
 
     mask = jnp.tril(jnp.ones((T, T), dtype=bool))[None, None, :, :]

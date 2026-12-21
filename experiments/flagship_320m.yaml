@@ -1,0 +1,46 @@
+# Flagship 320M Model (269M non-emb) trained on all 10B FineWeb-Edu tokens!
+# Combines every proven winner from Rounds 1-5:
+#   RMSNorm + RoPE + SwiGLU + QK-Norm + GQA (4x KV) + fixed muP (8/Dh) + cuDNN FlashAttention
+#
+# Target: ~2.65 - 2.75 val_loss (PPL ~14-15)
+# Hardware: 2x-4x H200 or 4x-8x A100 80GB (bfloat16)
+project: jax-gpt-ablations
+group: flagship_320m
+run_name: flagship_320m_10b
+data_dir: /scratch/$USER/my_llm_data/fineweb_edu
+
+model:
+  vocab_size: 50304
+  seq_len: 1024
+  d_model: 1024
+  hidden_dim: 2816          # ~8/3 * 1024 (SwiGLU)
+  num_heads: 16
+  num_kv_heads: 4           # GQA 4x smaller KV-cache
+  n_layers: 24
+  dtype: bfloat16
+  use_residual_init: true
+  use_remat: false          # FlashAttention keeps activation VRAM low on 80GB/141GB GPUs
+  use_flash_attn: true      # Native cuDNN FlashAttention (A100/H100/H200)
+  use_rmsnorm: true
+  use_rope: true
+  use_swiglu: true
+  use_qk_norm: true
+  use_mup: true
+  mup_base_width: 256       # m = 1024 / 256 = 4.0 -> hidden LR = 1e-3
+
+train:
+  seed: 0
+  micro_batch_size: 64      # Override to 128 on 4x H200 / 8x A100 with grad_accum_steps=2
+  grad_accum_steps: 4       # 64 * 4 * 1024 = 262,144 tokens/step
+  max_steps: 38000          # 38,000 * 262,144 = 9.96B tokens (~37 tok/non-emb param)
+  warmup_steps: 500
+  learning_rate: 4.0e-3     # muP base LR (hidden matrices get 4e-3 / 4 = 1e-3)
+  min_lr_ratio: 0.1
+  lr_schedule: cosine
+  weight_decay: 0.1
+  beta1: 0.9
+  beta2: 0.95
+  grad_clip: 1.0
+  log_every: 20
+  val_every: 500
+  val_batches: 10
