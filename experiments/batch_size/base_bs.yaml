@@ -1,0 +1,13 @@
+# Round 4: Critical Batch Size Sweep on A100 80GB (bfloat16)
+# Fixed token budget: 655.36M tokens per run across batch sizes 32k -> 512k tok/step.
+base: ../scaling/n25m.yaml
+group: critical_batch_size
+run_name: bs_base
+
+model:
+  dtype: bfloat16
+  use_remat: false   # A100 80GB has plenty of VRAM without recompute overhead
+
+train:
+  val_every: 250
+  log_every: 10
