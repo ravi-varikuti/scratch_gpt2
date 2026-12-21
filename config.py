@@ -36,11 +36,16 @@ class GPTConfig:
     use_swiglu: bool = False        # GELU MLP -> SwiGLU gated MLP
     use_qk_norm: bool = False       # RMSNorm on Q and K before attention logits
     rope_theta: float = 10000.0     # RoPE base frequency
+    num_kv_heads: int | None = None # None = MHA (num_heads); < num_heads = GQA/MQA
 
     # Round 2: Maximal Update Parameterization (muP, Yang et al. 2022)
     # Enables zero-shot LR transfer as d_model scales from mup_base_width upward.
     use_mup: bool = False
     mup_base_width: int = 256
+
+    @property
+    def kv_heads(self) -> int:
+        return self.num_heads if self.num_kv_heads is None else self.num_kv_heads
 
     @property
     def mup_width_mult(self) -> float:
@@ -72,6 +77,8 @@ class TrainConfig:
     warmup_steps: int = 200
     learning_rate: float = 3e-4
     min_lr_ratio: float = 0.1       # Cosine decays to min_lr_ratio * learning_rate
+    lr_schedule: str = "cosine"     # "cosine" or "wsd" (Warmup-Stable-Decay)
+    wsd_decay_frac: float = 0.2     # Fraction of max_steps in WSD cooldown (peak -> 0)
     weight_decay: float = 0.1
     beta1: float = 0.9
     beta2: float = 0.95

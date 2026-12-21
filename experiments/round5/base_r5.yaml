@@ -1,0 +1,14 @@
+# Round 5: GQA (Grouped-Query Attention) + WSD (Warmup-Stable-Decay)
+# Anchored directly to Round 4 winner `bs_64k_lr4.0e-3` (val_loss=3.5985, 655M tokens).
+# Uses micro_batch_size=32 x grad_accum=4 (= 65,536 tok/step) so it fits ANY 40GB or 80GB A100!
+base: ../batch_size/base_bs.yaml
+group: round5_gqa_wsd
+run_name: r5_base
+
+train:
+  micro_batch_size: 32
+  grad_accum_steps: 4
+  max_steps: 10000
+  warmup_steps: 200
+  learning_rate: 4.0e-3
+  val_every: 250

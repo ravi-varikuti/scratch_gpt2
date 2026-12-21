@@ -62,13 +62,27 @@ def build_optimizer(train_cfg: TrainConfig, model_cfg: GPTConfig | None = None):
     Returns `(tx, lr_schedule)` so we can log the current base LR cleanly.
     """
     decay_steps = max(train_cfg.max_steps, train_cfg.warmup_steps + 1)
-    lr_schedule = optax.warmup_cosine_decay_schedule(
-        init_value=0.0,
-        peak_value=train_cfg.learning_rate,
-        warmup_steps=train_cfg.warmup_steps,
-        decay_steps=decay_steps,
-        end_value=train_cfg.learning_rate * train_cfg.min_lr_ratio,
-    )
+    if train_cfg.lr_schedule == "wsd":
+        cooldown_steps = max(1, int(round(train_cfg.max_steps * train_cfg.wsd_decay_frac)))
+        stable_steps = max(0, train_cfg.max_steps - train_cfg.warmup_steps - cooldown_steps)
+        lr_schedule = optax.join_schedules(
+            schedules=[
+                optax.linear_schedule(0.0, train_cfg.learning_rate, max(train_cfg.warmup_steps, 1)),
+                optax.constant_schedule(train_cfg.learning_rate),
+                optax.linear_schedule(train_cfg.learning_rate, 0.0, cooldown_steps),
+            ],
+            boundaries=[train_cfg.warmup_steps, train_cfg.warmup_steps + stable_steps],
+        )
+    elif train_cfg.lr_schedule == "cosine":
+        lr_schedule = optax.warmup_cosine_decay_schedule(
+            init_value=0.0,
+            peak_value=train_cfg.learning_rate,
+            warmup_steps=train_cfg.warmup_steps,
+            decay_steps=decay_steps,
+            end_value=train_cfg.learning_rate * train_cfg.min_lr_ratio,
+        )
+    else:
+        raise ValueError(f"Unknown lr_schedule: {train_cfg.lr_schedule}")
 
     if model_cfg is not None and model_cfg.use_mup and model_cfg.mup_width_mult != 1.0:
         m = model_cfg.mup_width_mult

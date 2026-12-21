@@ -88,11 +88,12 @@ def init_block_params(key, cfg: GPTConfig):
     base_scale = 0.02 / math.sqrt(cfg.mup_width_mult)
     res_scale = base_scale / math.sqrt(2.0 * cfg.n_layers) if cfg.use_residual_init else base_scale
     head_dim = cfg.d_model // cfg.num_heads
+    kv_dim = cfg.kv_heads * head_dim
 
     block = {
         "Wq": init_linear(keys[0], cfg.d_model, cfg.d_model, scale=base_scale),
-        "Wk": init_linear(keys[1], cfg.d_model, cfg.d_model, scale=base_scale),
-        "Wv": init_linear(keys[2], cfg.d_model, cfg.d_model, scale=base_scale),
+        "Wk": init_linear(keys[1], cfg.d_model, kv_dim, scale=base_scale),
+        "Wv": init_linear(keys[2], cfg.d_model, kv_dim, scale=base_scale),
         "Wo": init_linear(keys[3], cfg.d_model, cfg.d_model, scale=res_scale),
         "gamma1": jnp.ones((cfg.d_model,), dtype=jnp.float32),
         "gamma2": jnp.ones((cfg.d_model,), dtype=jnp.float32),
@@ -156,23 +157,31 @@ def count_non_emb_params(params) -> int:
 def mha(x, p, cfg: GPTConfig, rope_freqs=None):
     B, T, D = x.shape
     H = cfg.num_heads
+    H_kv = cfg.kv_heads
     assert D % H == 0, f"d_model ({D}) must be divisible by num_heads ({H})"
+    assert H % H_kv == 0, f"num_heads ({H}) must be divisible by num_kv_heads ({H_kv})"
     Dh = D // H
 
-    Q = (x @ p["Wq"]).reshape(B, T, H, Dh).transpose(0, 2, 1, 3)  # (B, H, T, Dh)
-    K = (x @ p["Wk"]).reshape(B, T, H, Dh).transpose(0, 2, 1, 3)
-    V = (x @ p["Wv"]).reshape(B, T, H, Dh).transpose(0, 2, 1, 3)
+    Q = (x @ p["Wq"]).reshape(B, T, H, Dh).transpose(0, 2, 1, 3)       # (B, H, T, Dh)
+    K = (x @ p["Wk"]).reshape(B, T, H_kv, Dh).transpose(0, 2, 1, 3)    # (B, H_kv, T, Dh)
+    V = (x @ p["Wv"]).reshape(B, T, H_kv, Dh).transpose(0, 2, 1, 3)    # (B, H_kv, T, Dh)
 
-    # Optional QK-Norm (bounds attention logits for higher LR stability)
+    # Optional QK-Norm (applied before GQA repeat so we only norm H_kv heads)
     if cfg.use_qk_norm:
         Q = rms_norm(Q, p["q_gamma"])
         K = rms_norm(K, p["k_gamma"])
 
-    # Optional RoPE (injects relative position into Q and K at every layer)
+    # Optional RoPE (applied before GQA repeat)
     if cfg.use_rope:
         cos, sin = rope_freqs
         Q = apply_rope(Q, cos, sin)
         K = apply_rope(K, cos, sin)
+
+    # GQA / MQA: repeat K and V heads across query groups when H_kv < H
+    if H_kv != H:
+        group_size = H // H_kv
+        K = jnp.repeat(K, group_size, axis=1)
+        V = jnp.repeat(V, group_size, axis=1)
 
     # Attention logits & softmax in float32 to prevent FP16 overflow/underflow.
     # Under muP, attention scales as 1 / Dh (calibrated by 8.0 so Dh=64 starts at

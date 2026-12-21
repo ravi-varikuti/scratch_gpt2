@@ -98,6 +98,7 @@ def parse_args():
     p.add_argument("--d_model", type=int, default=None)
     p.add_argument("--hidden_dim", type=int, default=None)
     p.add_argument("--num_heads", type=int, default=None)
+    p.add_argument("--num_kv_heads", type=int, default=None)
     p.add_argument("--n_layers", type=int, default=None)
     p.add_argument("--dtype", choices=["float32", "float16", "bfloat16"], default=None)
     p.add_argument("--no_residual_init", action="store_true")
@@ -117,6 +118,8 @@ def parse_args():
     p.add_argument("--warmup_steps", type=int, default=None)
     p.add_argument("--learning_rate", type=float, default=None)
     p.add_argument("--min_lr_ratio", type=float, default=None)
+    p.add_argument("--lr_schedule", choices=["cosine", "wsd"], default=None)
+    p.add_argument("--wsd_decay_frac", type=float, default=None)
     p.add_argument("--weight_decay", type=float, default=None)
     p.add_argument("--beta1", type=float, default=None)
     p.add_argument("--beta2", type=float, default=None)
@@ -132,7 +135,7 @@ def resolve_configs(args):
     exp = load_experiment_yaml(args.config) if args.config else {}
 
     model_kwargs = dict(exp.get("model", {}))
-    for k in ("vocab_size", "seq_len", "d_model", "hidden_dim", "num_heads", "n_layers", "dtype", "mup_base_width"):
+    for k in ("vocab_size", "seq_len", "d_model", "hidden_dim", "num_heads", "num_kv_heads", "n_layers", "dtype", "mup_base_width"):
         if getattr(args, k) is not None:
             model_kwargs[k] = getattr(args, k)
     if args.no_residual_init:
@@ -144,7 +147,8 @@ def resolve_configs(args):
     train_kwargs = dict(exp.get("train", {}))
     for k in (
         "seed", "micro_batch_size", "grad_accum_steps", "max_steps", "warmup_steps",
-        "learning_rate", "min_lr_ratio", "weight_decay", "beta1", "beta2",
+        "learning_rate", "min_lr_ratio", "lr_schedule", "wsd_decay_frac",
+        "weight_decay", "beta1", "beta2",
         "grad_clip", "log_every", "val_every", "val_batches",
     ):
         if getattr(args, k) is not None:
