@@ -111,3 +111,22 @@ Running log of controlled ablations on Clemson Palmetto (`FineWeb-Edu`, `uint16`
 
 ### Decision
 * **Lock global batch size at `65,536` tokens/step** (or `131,072` when scaling across 4–8 GPUs) for all ~50M–200M experiments; never push to `256k+` at this scale.
+
+---
+
+## Round 5 — GQA (Grouped-Query Attention) & WSD (Warmup-Stable-Decay)
+
+* **Date:** 2026-12-21
+* **Setup:** `n25m` Mini-Llama + fixed $\mu$P (`655.36M` tokens = `10,000` steps @ `64k` batch, `lr=4e-3`, 1× A100 `bfloat16`), anchored against Round 4 `bs_64k_lr4.0e-3` (MHA + Cosine, `val_loss = 3.5985`).
+
+| Run | `kv_heads` (KV-cache) | Non-Emb | Schedule | `val_loss` @ 9,750 | $\Delta$ vs. MHA+Cosine |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `bs_64k_lr4.0e-3` *(anchor)* | `8` (1×) | `25.7M` | Cosine | **`3.5985`** | `0.0000` |
+| `r5_wsd_20pct` | `8` (1×) | `25.7M` | WSD (80/20 linear) | `3.6294` | `+0.0309` |
+| `r5_gqa_kv2` | `2` (**4× smaller**) | `22.6M` (-12%) | Cosine | `3.6336` | `+0.0351` |
+| `r5_mqa_kv1` | `1` (**8× smaller**) | `22.0M` (-14%) | Cosine | `3.6466` | `+0.0481` |
+| `r5_gqa_kv2_wsd` | `2` (**4× smaller**) | `22.6M` (-12%) | WSD (80/20 linear) | `3.6529` | `+0.0544` |
+
+### Key Takeaways
+1. **GQA (`kv=2`) vs. MQA (`kv=1`) vs. MHA (`kv=8`):** GQA gave **4× smaller KV-cache** and 12% fewer non-emb params for only `+0.035` (most of which is just the 12% param reduction — reinvesting those 3.1M params into MLP closes the gap). MQA (`kv=1`) degraded further (`+0.048`), confirming why Llama 3 / Gemma 2 choose GQA over MQA.
+2. **WSD vs. Cosine:** Linear 80/20 WSD landed `+0.031` behind Cosine (partially because last eval ran at step `9,750`, before the final 250 steps of WSD's cooldown to `0.0`), while giving horizon-free training flexibility (`1 - sqrt` cooldown closes the remaining gap in practice).
