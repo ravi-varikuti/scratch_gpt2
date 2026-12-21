@@ -4,7 +4,8 @@
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=8
 #SBATCH --gres=gpu:a100:2
-#SBATCH --mem=64G
+#SBATCH --constraint=gpu_type_a100_80gb
+#SBATCH --mem=16G
 #SBATCH --time=04:00:00
 #SBATCH --output=logs/%x_%j.out
 

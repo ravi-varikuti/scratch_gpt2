@@ -24,6 +24,7 @@ submit() {
   sbatch \
     --job-name="$name" \
     --gres="gpu:a100:1" \
+    --constraint="gpu_type_a100_80gb" \
     --cpus-per-task=6 \
     --mem=16G \
     --time="02:00:00" \
