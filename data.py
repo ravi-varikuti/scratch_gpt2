@@ -80,3 +80,20 @@ class ShardedTokenLoader:
             x.reshape(self.grad_accum_steps, self.local_B, self.seq_len),
             y.reshape(self.grad_accum_steps, self.local_B, self.seq_len),
         )
+
+    def state_dict(self) -> dict:
+        """Serializable position + RNG state for exact checkpoint resume."""
+        return {
+            "shard_idx": (self.shard_idx - self.process_index) % len(self.shards),
+            "base_pos": self.pos - self.process_index * self.stride,
+            "rng_state": self.rng.bit_generator.state,
+        }
+
+    def load_state_dict(self, state: dict):
+        if not state:
+            return
+        self.shard_idx = (state["shard_idx"] + self.process_index) % len(self.shards)
+        self._load_shard(self.shard_idx)
+        self.pos = state["base_pos"] + self.process_index * self.stride
+        if "rng_state" in state and self.process_index == 0:
+            self.rng.bit_generator.state = state["rng_state"]

@@ -35,7 +35,16 @@ def setup_distributed():
         jax.distributed.initialize()
 
 
-def save_checkpoint(path: str, step: int, params, opt_state, scaler):
+def save_checkpoint(
+    path: str,
+    step: int,
+    params,
+    opt_state,
+    scaler,
+    train_loader_state=None,
+    val_loader_state=None,
+    wandb_run_id=None,
+):
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     tmp_path = path + ".tmp"
     ckpt = {
@@ -43,6 +52,9 @@ def save_checkpoint(path: str, step: int, params, opt_state, scaler):
         "params": jax.device_get(params),
         "opt_state": jax.device_get(opt_state),
         "scaler": jax.device_get(scaler),
+        "train_loader_state": train_loader_state,
+        "val_loader_state": val_loader_state,
+        "wandb_run_id": wandb_run_id,
     }
     with open(tmp_path, "wb") as f:
         pickle.dump(ckpt, f)
@@ -55,7 +67,15 @@ def load_checkpoint(path: str, replicated_sharding):
     params = jax.device_put(ckpt["params"], replicated_sharding)
     opt_state = jax.device_put(ckpt["opt_state"], replicated_sharding)
     scaler = jax.device_put(ckpt["scaler"], replicated_sharding)
-    return ckpt["step"], params, opt_state, scaler
+    return (
+        ckpt["step"],
+        params,
+        opt_state,
+        scaler,
+        ckpt.get("train_loader_state"),
+        ckpt.get("val_loader_state"),
+        ckpt.get("wandb_run_id"),
+    )
 
 
 def parse_args():
@@ -178,10 +198,21 @@ def main():
 
     ckpt_path = os.path.join(ckpt_dir, "latest.pkl")
     start_step = 0
+    resumed_train_loader_state = None
+    resumed_val_loader_state = None
+    resumed_wandb_id = None
     if args.resume and os.path.exists(ckpt_path):
-        start_step, params, opt_state, scaler = load_checkpoint(ckpt_path, replicated)
+        (
+            start_step,
+            params,
+            opt_state,
+            scaler,
+            resumed_train_loader_state,
+            resumed_val_loader_state,
+            resumed_wandb_id,
+        ) = load_checkpoint(ckpt_path, replicated)
         if is_main:
-            print(f"Resumed from {ckpt_path} at step {start_step}")
+            print(f"Resumed from {ckpt_path} at step {start_step} (wandb_id={resumed_wandb_id})")
 
     total_params = count_params(params)
     non_emb_params = count_non_emb_params(params)
@@ -235,9 +266,13 @@ def main():
         process_index=jax.process_index(),
         process_count=num_hosts,
     )
+    if resumed_train_loader_state is not None:
+        train_loader.load_state_dict(resumed_train_loader_state)
+    if resumed_val_loader_state is not None:
+        val_loader.load_state_dict(resumed_val_loader_state)
 
     # -----------------------
-    # W&B (main host only)
+    # W&B (main host only; stitches seamlessly on Slurm requeue via id + resume="allow")
     # -----------------------
     wandb_run = None
     if is_main and not args.no_wandb:
@@ -247,6 +282,8 @@ def main():
             project=project,
             group=group,
             name=run_name,
+            id=resumed_wandb_id,
+            resume="allow",
             config={
                 "model": model_cfg.__dict__,
                 "train": train_cfg.__dict__,
@@ -329,13 +366,31 @@ def main():
                         },
                         step=step,
                     )
-                save_checkpoint(ckpt_path, step + 1, params, opt_state, scaler)
+                save_checkpoint(
+                    ckpt_path,
+                    step + 1,
+                    params,
+                    opt_state,
+                    scaler,
+                    train_loader_state=train_loader.state_dict(),
+                    val_loader_state=val_loader.state_dict(),
+                    wandb_run_id=wandb_run.id if wandb_run is not None else resumed_wandb_id,
+                )
             # Exclude eval/checkpoint time from training tok/s measurement
             t0 = time.perf_counter()
             steps_since_log = 0
 
     if is_main:
-        save_checkpoint(ckpt_path, train_cfg.max_steps, params, opt_state, scaler)
+        save_checkpoint(
+            ckpt_path,
+            train_cfg.max_steps,
+            params,
+            opt_state,
+            scaler,
+            train_loader_state=train_loader.state_dict(),
+            val_loader_state=val_loader.state_dict(),
+            wandb_run_id=wandb_run.id if wandb_run is not None else resumed_wandb_id,
+        )
         if wandb_run is not None:
             wandb_run.finish()
 
