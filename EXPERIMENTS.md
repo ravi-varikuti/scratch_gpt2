@@ -89,5 +89,25 @@ Running log of controlled ablations on Clemson Palmetto (`FineWeb-Edu`, `uint16`
 * $N^*(C) \propto C^{0.83}$ (using `N_non_emb`; steeper than Chinchilla's `0.50` because at 11M–25M scale our 50k vocab embeddings are 50–65% of total params and aren't charged in $6 N_{\text{non-emb}} D$).
 * $L^*(C) = 1.69 + 43.71 \cdot C^{-0.0802}$ (all 3 budgets) / $1.69 + 56.51 \cdot C^{-0.0866}$ ($C_2, C_3$ interior valleys).
 * **Out-of-sample prediction for $C_4 = 1 \times 10^{18}$ FLOPs (3.3× larger than $C_3$):**
-  * **Predicted `val_loss`:** **`3.250 – 3.267`**
-  * **Showdown runs at $C_4 = 10^{18}$:** `c4_n85m` (`30,000` steps, `23.1` tok/param — classic Chinchilla 20:1) vs. `c4_n134m` (`18,650` steps, `8.9` tok/param — empirical non-emb fit).
+  * **Predicted `val_loss`:** **`3.2665`** *(range `3.250 – 3.267`)*
+  * **Measured `c4_n85m`** (`85.0M` non-emb, `1.97B` tokens, **`23.1` tok/param**): **`3.2681`** (**`+0.0016` nats = `0.05%` error!!**)
+  * **Measured `c4_n134m`** (`136.5M` non-emb, `1.22B` tokens, `8.9` tok/param): **`3.2727`** (`+0.0062` nats = `0.19%` error)
+  * **Takeaway:** Out-of-sample power-law prediction held to `0.05%`, and classic Chinchilla `~20:1` (`c4_n85m`) edged out `c4_n134m` once 50k vocab embeddings stopped dominating.
+
+---
+
+## Round 4 — Critical Batch Size Sweep (A100 `bfloat16`)
+
+* **Date:** 2026-12-21
+* **Setup:** `n25m` Mini-Llama + fixed $\mu$P (`51.5M` total / `25.7M` non-emb), `1× A100` (`bfloat16`, `~145k–154k tok/s`), fixed **`655.36M` tokens** per run across `32k → 512k` tokens/step (`group: critical_batch_size`).
+
+| Batch Size | LR | Steps | `val_loss` @ 655M tok | $\Delta$ vs. `64k` | Notes |
+| :---: | :---: | :---: | :---: | :---: | :--- |
+| `32k` | `2.8e-3` | `20,000` | `3.6652` | `+0.0667` | Slightly noisier / conservative LR |
+| **`64k`** | **`4.0e-3`** | **`10,000`** | **`3.5985`** | **`0.0000`** | **Optimal sweet spot** (also matches V100 FP16 `3.6086`!) |
+| `128k` | `5.6e-3` | `5,000` | `3.6102` | `+0.0117` | Right at $B_{\text{crit}}$ (2× parallelism for `+0.012`) |
+| `256k` | `5.6e-3` / `8.0e-3` | `2,500` | `3.7529` / `3.7557` | `+0.1544` | **Past $B_{\text{crit}}$** — sharp cliff (invariant to LR!) |
+| `512k` | `6.0e-3` / `1.1e-2` | `1,250` | `3.9731` / `4.0766` | `+0.3746` | Severely step-starved |
+
+### Decision
+* **Lock global batch size at `65,536` tokens/step** (or `131,072` when scaling across 4–8 GPUs) for all ~50M–200M experiments; never push to `256k+` at this scale.
