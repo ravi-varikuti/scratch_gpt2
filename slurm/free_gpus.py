@@ -6,7 +6,7 @@ import sys
 
 def main():
     partition = sys.argv[1] if len(sys.argv) > 1 else "work1"
-    out = subprocess.check_output(["scontrol", "show", "node", "-o"], text=True)
+    out = subprocess.check_output(["scontrol", "show", "node", "-o"], universal_newlines=True)
 
     free_by_type = {}
     free_nodes = {}
