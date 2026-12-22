@@ -99,6 +99,16 @@ def tiled_causal_attn(Q, K, V, scale, block_size=128):
     return out_blocks.transpose(1, 2, 0, 3, 4).reshape(B, H, T, Dh)
 
 
+def cudnn_flash_attn(Q, K, V, scale):
+    """Native cuDNN FlashAttention (A100/H100/H200 BF16/FP16, native GQA!)."""
+    q_bthd = Q.transpose(0, 2, 1, 3)
+    k_bshd = K.transpose(0, 2, 1, 3)
+    v_bshd = V.transpose(0, 2, 1, 3)
+    return jax.nn.dot_product_attention(
+        q_bthd, k_bshd, v_bshd, scale=scale, is_causal=True, implementation="cudnn"
+    ).transpose(0, 2, 1, 3)
+
+
 def time_fn(fn, args, warmup=3, iters=10):
     # Compile + warmup
     for _ in range(warmup):
@@ -112,7 +122,7 @@ def time_fn(fn, args, warmup=3, iters=10):
     return dt * 1000.0  # ms
 
 
-def bench_transformer_blocks(B, T, D, H, H_kv, FF, L, dtype):
+def bench_transformer_blocks(B, T, D, H, H_kv, FF, L, dtype, include_flash=False):
     Dh = D // H
     kv_dim = H_kv * Dh
     scale = 1.0 / math.sqrt(Dh)
@@ -149,7 +159,11 @@ def bench_transformer_blocks(B, T, D, H, H_kv, FF, L, dtype):
     p_fus = jax.vmap(init_fused)(jax.random.split(key, L))
 
     def make_loss_and_grad(fused: bool, remat_mode: str, attn_mode: str):
-        attn_fn = tiled_causal_attn if attn_mode == "tiled" else einsum_causal_attn
+        attn_fn = {
+            "einsum": einsum_causal_attn,
+            "tiled": tiled_causal_attn,
+            "flash": cudnn_flash_attn,
+        }[attn_mode]
 
         def block(x, p):
             x1 = rms_norm(x, p["g1"])
@@ -192,8 +206,16 @@ def bench_transformer_blocks(B, T, D, H, H_kv, FF, L, dtype):
         ("1. Baseline (einsum + full remat)",          False, "full",      "einsum", p_sep),
         ("2. Selective remat (save matmuls only)",     False, "selective", "einsum", p_sep),
         ("3. Fused QKV/GateUp + selective remat",      True,  "selective", "einsum", p_fus),
-        ("4. Pure-JAX Tiled Attn + selective remat",   True,  "selective", "tiled",  p_fus),
     ]
+    if include_flash:
+        configs.extend([
+            ("4. cuDNN FlashAttn + selective remat",   True,  "selective", "flash",  p_fus),
+            ("5. cuDNN FlashAttn + NO remat (80GB!)",  True,  "none",      "flash",  p_fus),
+        ])
+    else:
+        configs.append(
+            ("4. Pure-JAX Tiled Attn + selective remat", True, "selective", "tiled", p_fus)
+        )
     base_ms = None
     for label, fused, rmode, amode, params in configs:
         fn = make_loss_and_grad(fused, rmode, amode)
@@ -250,16 +272,19 @@ def bench_chunked_ce(B, T, D, V=50304, chunk_size=2048, dtype=jnp.float16):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--small", action="store_true", help="Smaller dimensions for local GPU testing")
+    p.add_argument("--dtype", choices=["float16", "bfloat16"], default="float16")
+    p.add_argument("--flash", action="store_true", help="Benchmark cuDNN FlashAttention (A100/H100/H200)")
     args = p.parse_args()
 
+    dt = jnp.bfloat16 if args.dtype == "bfloat16" else jnp.float16
     print("Device:", jax.devices()[0])
     if args.small:
-        bench_transformer_blocks(B=4, T=512, D=512, H=8, H_kv=2, FF=1408, L=8, dtype=jnp.float16)
-        bench_chunked_ce(B=4, T=512, D=512, chunk_size=512, dtype=jnp.float16)
+        bench_transformer_blocks(B=4, T=512, D=512, H=8, H_kv=2, FF=1408, L=8, dtype=dt, include_flash=args.flash)
+        bench_chunked_ce(B=4, T=512, D=512, chunk_size=512, dtype=dt)
     else:
-        # Exact flagship_320m_v100 per-GPU dimensions (1x V100 32GB)
-        bench_transformer_blocks(B=8, T=1024, D=1024, H=16, H_kv=4, FF=2816, L=24, dtype=jnp.float16)
-        bench_chunked_ce(B=8, T=1024, D=1024, chunk_size=2048, dtype=jnp.float16)
+        # Exact flagship_320m per-GPU dimensions (1x V100 32GB or 1x A100 80GB)
+        bench_transformer_blocks(B=8, T=1024, D=1024, H=16, H_kv=4, FF=2816, L=24, dtype=dt, include_flash=args.flash)
+        bench_chunked_ce(B=8, T=1024, D=1024, chunk_size=2048, dtype=dt)
 
 
 if __name__ == "__main__":
