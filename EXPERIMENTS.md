@@ -1,6 +1,6 @@
 # Pretraining Experiments Lab Notebook
 
-Running log of controlled ablations on Clemson Palmetto (`FineWeb-Edu`, `uint16` shards on `/scratch`, pure JAX SPMD).
+Running log of controlled ablations on a multi-GPU Slurm cluster (`FineWeb-Edu`, `uint16` shards on `/scratch`, pure JAX SPMD).
 
 ---
 
@@ -39,7 +39,7 @@ Running log of controlled ablations on Clemson Palmetto (`FineWeb-Edu`, `uint16`
 5. **Warmup & residual init** had minimal effect at shallow `8L` + conservative `3e-4` (expected to matter far more at higher LRs or deeper models).
 
 ### Decision (Ratchet to `baseline_v2.yaml`)
-* **Promoted** `RMSNorm + RoPE + SwiGLU(1408) + QK-Norm` + `lr=1e-3` into [experiments/baseline_v2.yaml](file:///home/ravi/my_llm/experiments/baseline_v2.yaml) as our new baseline for future rounds.
+* **Promoted** `RMSNorm + RoPE + SwiGLU(1408) + QK-Norm` + `lr=1e-3` into [experiments/baseline_v2.yaml](experiments/baseline_v2.yaml) as our new baseline for future rounds.
 
 ---
 
@@ -65,10 +65,10 @@ Running log of controlled ablations on Clemson Palmetto (`FineWeb-Edu`, `uint16`
 ### Key Takeaways
 1. **Textbook SP failure:** Optimal LR shifted left by an exact factor of 2 every time width doubled (`4e-3 → 2e-3 → 1e-3`). Transferring `sp_d256`'s optimal `4e-3` to `sp_d1024` cost **`+0.071` nats**.
 2. **Textbook $\mu$P alignment:** All 3 widths stayed vertically aligned at `4e-3` across a 4× width jump.
-3. **Caught `1/Dh` + QK-Norm damping:** Raw `1/64` attention scaling damped QK-Norm logits by 8× vs. `1/sqrt(64) = 1/8`, causing a uniform `+0.035` offset at `4e-3` (larger at low LRs because `q_gamma/k_gamma` couldn't grow to `2.83` fast enough). **Fix applied:** `scale = 8.0 / Dh` in [model.py](file:///home/ravi/my_llm/model.py) preserves `1/Dh` $\mu$P scaling with zero damping at `Dh=64`.
+3. **Caught `1/Dh` + QK-Norm damping:** Raw `1/64` attention scaling damped QK-Norm logits by 8× vs. `1/sqrt(64) = 1/8`, causing a uniform `+0.035` offset at `4e-3` (larger at low LRs because `q_gamma/k_gamma` couldn't grow to `2.83` fast enough). **Fix applied:** `scale = 8.0 / Dh` in [model.py](model.py) preserves `1/Dh` $\mu$P scaling with zero damping at `Dh=64`.
 
 ### Decision (Round 3 — Chinchilla IsoFLOP Scaling)
-* Use fixed $\mu$P (`scale = 8.0 / Dh`, `base_lr = 4e-3`) across 3 IsoFLOP compute budgets ($C_1=3\times10^{16}$, $C_2=10^{17}$, $C_3=3\times10^{17}$) × 4 model sizes = **12 runs** via [slurm/launch_chinchilla.sh](file:///home/ravi/my_llm/slurm/launch_chinchilla.sh).
+* Use fixed $\mu$P (`scale = 8.0 / Dh`, `base_lr = 4e-3`) across 3 IsoFLOP compute budgets ($C_1=3\times10^{16}$, $C_2=10^{17}$, $C_3=3\times10^{17}$) × 4 model sizes = **12 runs** via [slurm/launch_chinchilla.sh](slurm/launch_chinchilla.sh).
 
 ---
 
@@ -85,7 +85,7 @@ Running log of controlled ablations on Clemson Palmetto (`FineWeb-Edu`, `uint16`
 | **$C_2 = 1\times10^{17}$** | `3.6662` | **`3.6086`** | `3.6727` | `3.8528` | — | `22.0M` | `756M` | `34.3` | `3.5949` |
 | **$C_3 = 3\times10^{17}$** | — | `3.4905` | **`3.4239`** | `3.4387` | `3.5014` | `57.4M` | `871M` | `15.2` | `3.4220` |
 
-### Power-Law Fit ([fit_scaling_law.py](file:///home/ravi/my_llm/fit_scaling_law.py))
+### Power-Law Fit ([fit_scaling_law.py](fit_scaling_law.py))
 * $N^*(C) \propto C^{0.83}$ (using `N_non_emb`; steeper than Chinchilla's `0.50` because at 11M–25M scale our 50k vocab embeddings are 50–65% of total params and aren't charged in $6 N_{\text{non-emb}} D$).
 * $L^*(C) = 1.69 + 43.71 \cdot C^{-0.0802}$ (all 3 budgets) / $1.69 + 56.51 \cdot C^{-0.0866}$ ($C_2, C_3$ interior valleys).
 * **Out-of-sample prediction for $C_4 = 1 \times 10^{18}$ FLOPs (3.3× larger than $C_3$):**

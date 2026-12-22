@@ -3,8 +3,8 @@ Multi-GPU & Multi-Node GPT Pretraining in Pure JAX (modern `jax.sharding` SPMD).
 
 Runs identically on:
   - 1 local GPU (for fast smoke tests)
-  - 1 Palmetto node with 2x / 4x V100 (or A100)
-  - Multi-node Palmetto Slurm jobs (`srun` + `jax.distributed.initialize()`)
+  - 1 GPU node with 2x / 4x / 8x V100, A100, or H200
+  - Multi-node Slurm jobs (`srun` + `jax.distributed.initialize()`)
 
 Example (local smoke test):
   python prepare_data.py --dataset local --out_dir data/local

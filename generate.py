@@ -9,7 +9,7 @@ instead of O(T^2).
 
 Supports every model variant in this repo (GPT-2, Mini-Llama, muP, GQA/MQA).
 
-Usage (on Palmetto):
+Usage:
   python generate.py \
     --config experiments/scaling/n85m.yaml \
     --ckpt /scratch/$USER/my_llm_ckpts/<c4_n85m_dir>/latest.pkl \

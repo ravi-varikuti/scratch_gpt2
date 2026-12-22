@@ -10,7 +10,7 @@ class ShardedTokenLoader:
     Each call to `next_batch()` returns `(x, y)` of shape:
         (grad_accum_steps, local_micro_batch_size, seq_len) as int32 numpy arrays.
 
-    In multi-host JAX (e.g. multi-node Slurm on Palmetto), pass
+    In multi-host JAX (e.g. multi-node Slurm), pass
     `process_index=jax.process_index()` and `process_count=jax.process_count()`
     so every node reads a disjoint slice of the dataset stream.
     """

@@ -1,5 +1,5 @@
 """
-Fits empirical Chinchilla IsoFLOP scaling laws from Round 3 Palmetto runs,
+Fits empirical Chinchilla IsoFLOP scaling laws from Round 3 runs,
 saves `scaling_laws.png`, and prints an out-of-sample prediction for C4 = 1e18 FLOPs.
 """
 import numpy as np
@@ -16,7 +16,7 @@ NON_EMB = {
     "n134m": 136.51e6,
 }
 
-# Measured final val_loss from Round 3 Palmetto runs (all full cosine decay, 65,536 tok/step)
+# Measured final val_loss from Round 3 runs (all full cosine decay, 65,536 tok/step)
 # Format: budget_C -> list of (model_key, steps, val_loss)
 RESULTS = {
     3e16: [
@@ -130,7 +130,7 @@ for C, (coeffs, Ns_all, Ls_all) in parabolas.items():
 ax.set_xscale("log")
 ax.set_xlabel("Non-embedding Parameters N (Millions)")
 ax.set_ylabel("Validation Loss")
-ax.set_title("1. IsoFLOP Profiles (Palmetto V100)")
+ax.set_title("1. IsoFLOP Profiles (V100)")
 ax.set_ylim(3.35, 4.35)
 ax.grid(True, alpha=0.3)
 ax.legend()
@@ -171,5 +171,5 @@ ax.grid(True, alpha=0.3)
 ax.legend()
 
 plt.tight_layout()
-plt.savefig("/home/ravi/my_llm/scaling_laws.png", dpi=150)
-print("\nSaved plot -> /home/ravi/my_llm/scaling_laws.png")
+plt.savefig("scaling_laws.png", dpi=150)
+print("\nSaved plot -> scaling_laws.png")

@@ -9,7 +9,7 @@ Usage:
   # Local smoke test (uses existing data.txt):
   python prepare_data.py --dataset local --out_dir data/local
 
-  # On Palmetto /scratch (streams full FineWeb-Edu 10BT sample using Rust threads):
+  # On HPC /scratch (streams full FineWeb-Edu 10BT sample using Rust threads):
   python prepare_data.py --dataset fineweb_edu --out_dir /scratch/$USER/my_llm_data/fineweb_edu --max_tokens 0 --num_threads 16
 """
 import argparse

@@ -10,11 +10,11 @@
 set -euo pipefail
 mkdir -p logs
 
-# Keep HuggingFace cache off /home (small quota on Palmetto)
+# Keep HuggingFace cache off /home (small quota on HPC clusters)
 export HF_HOME="/scratch/$USER/hf_cache"
 mkdir -p "$HF_HOME"
 
-# Activate conda environment on Palmetto
+# Activate conda environment (override CONDA_ENV if needed)
 module load anaconda3 2>/dev/null || true
 source "$(conda info --base)/etc/profile.d/conda.sh"
 conda activate jax-ai-stack

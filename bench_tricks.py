@@ -14,7 +14,7 @@ Usage:
   # Local quick check (smaller size):
   python bench_tricks.py --small
 
-  # Full 320M flagship scale on Palmetto 1x V100 32GB:
+  # Full 320M flagship scale on 1x V100 32GB or 1x A100 80GB:
   python bench_tricks.py
 """
 import argparse

@@ -4,7 +4,7 @@
 # Uses 1x A100 80GB (bfloat16) per run so jobs slot straight into `mix` A100 nodes (~40-55 min each).
 # Scales LR by sqrt(B) from our proven 64k @ lr=4e-3 anchor, plus 2 lower-LR safety checks at 256k/512k.
 #
-# Usage (on Palmetto):
+# Usage:
 #   bash slurm/launch_batch_size.sh
 
 set -euo pipefail

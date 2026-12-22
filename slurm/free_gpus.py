@@ -1,4 +1,4 @@
-"""Print truly FREE GPUs per GPU type in a Palmetto Slurm partition (default: work1)."""
+"""Print truly FREE GPUs per GPU type in a Slurm partition (pass partition name as arg 1)."""
 import re
 import subprocess
 import sys

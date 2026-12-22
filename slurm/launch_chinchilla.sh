@@ -6,7 +6,7 @@
 #   - 4x V100 runs: micro_batch_size=64 (16/GPU), grad_accum_steps=2 (2x faster wall-clock!)
 #   - Heavy remat models on 4x V100: micro_batch_size=32 (8/GPU), grad_accum_steps=4
 #
-# Usage (on Palmetto):
+# Usage:
 #   bash slurm/launch_chinchilla.sh
 
 set -euo pipefail

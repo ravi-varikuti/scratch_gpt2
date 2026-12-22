@@ -1,4 +1,4 @@
-# Flagship 320M x 10B tokens configured for single-node 8x V100 32GB (phase ai01a)
+# Flagship 320M x 10B tokens configured for single-node 8x V100 32GB
 # Same exact architecture & 262,144 tok/step math as flagship_320m.yaml, adapted for Volta SM70:
 #   - float16 + dynamic loss scaling (Volta Tensor Cores)
 #   - use_flash_attn: false (cuDNN FlashAttention requires Ampere+ SM80)

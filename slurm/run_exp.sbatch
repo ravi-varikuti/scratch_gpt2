@@ -20,7 +20,7 @@ export PYTHONUNBUFFERED=1
 CONFIG_PATH="${1:?Usage: sbatch slurm/run_exp.sbatch <experiments/foo.yaml> [extra_cli_args...]}"
 shift
 
-# Activate conda environment on Palmetto
+# Activate conda environment
 module load anaconda3 2>/dev/null || true
 source "$(conda info --base)/etc/profile.d/conda.sh"
 conda activate jax-ai-stack

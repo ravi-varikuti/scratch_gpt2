@@ -2,7 +2,7 @@
 # Round 5: GQA (kv=2, kv=1) + WSD (80% stable / 20% linear cooldown) on 1x A100 BF16
 # Runs cleanly on BOTH 40GB and 80GB A100s (~45-55 min each, 655M tokens = 10,000 steps).
 #
-# Usage (on Palmetto):
+# Usage:
 #   bash slurm/launch_round5.sh
 
 set -euo pipefail

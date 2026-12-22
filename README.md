@@ -1,6 +1,6 @@
 # Pure-JAX GPT Pretraining & Ablation Lab
 
-A minimal, framework-free **pure-JAX** LLM pretraining codebase designed to deeply understand what actually matters in pretraining (optimization, stability, modern architecture upgrades, and scaling) while practicing modern JAX (`vmap`, `lax.scan`, `jax.sharding`, mixed precision) on Clemson’s **Palmetto** cluster (V100 32GB & A100).
+A minimal, framework-free **pure-JAX** LLM pretraining codebase designed to deeply understand what actually matters in pretraining (optimization, stability, modern architecture upgrades, $\mu$P, and Chinchilla scaling) while practicing modern JAX (`vmap`, `lax.scan`, `jax.sharding`, mixed precision) on multi-GPU Slurm clusters (V100, A100, H200).
 
 ---
 
@@ -15,7 +15,7 @@ my_llm/
 ├── prepare_data.py        # Multithreaded tiktoken pre-tokenizer (local data.txt or FineWeb-Edu 10BT -> uint16 .bin)
 ├── train.py               # Modern JAX SPMD training loop (Mesh + NamedSharding), W&B logging, atomic checkpoints
 ├── experiments/           # Git-tracked YAML configs inheriting from baseline.yaml (Suite A & Suite B)
-└── slurm/                 # Palmetto Slurm scripts (data prep, run_exp.sbatch, V100 single/multi-node, A100)
+└── slurm/                 # Slurm cluster scripts (data prep, run_exp.sbatch, V100/A100/H200)
 ```
 
 ---
@@ -65,13 +65,12 @@ python train.py \
   --max_steps 20 --no_wandb
 ```
 
-### Palmetto Setup & Data Prep (One-Time)
+### Slurm Cluster Setup & Data Prep (One-Time)
 ```bash
-git clone git@github.com:ravi-varikuti/scratch_gpt2.git ~/my_llm
-cd ~/my_llm
+git clone https://github.com/ravi-varikuti/scratch_gpt2.git
+cd scratch_gpt2
 
-# One-time W&B login (in jax-ai-stack env)
-conda activate jax-ai-stack
+# One-time W&B login
 wandb login
 
 # Stream & tokenize FineWeb-Edu 10BT onto /scratch/$USER/my_llm_data/fineweb_edu (~20 GB, ~1 hr on 16 CPUs)
@@ -79,8 +78,8 @@ sbatch slurm/prepare_data.sbatch
 tail -f logs/prep_fineweb_*.out
 ```
 
-### Running Experiments on Palmetto
-Use [slurm/run_exp.sbatch](file:///home/ravi/my_llm/slurm/run_exp.sbatch) with any YAML in `experiments/`:
+### Running Experiments on Slurm
+Use [slurm/run_exp.sbatch](slurm/run_exp.sbatch) with any YAML in `experiments/`:
 
 ```bash
 # Single experiment (2x V100 FP16)

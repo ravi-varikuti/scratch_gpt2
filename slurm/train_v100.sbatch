@@ -11,7 +11,7 @@
 set -euo pipefail
 mkdir -p logs
 
-# Activate conda environment on Palmetto
+# Activate conda environment
 module load anaconda3 2>/dev/null || true
 source "$(conda info --base)/etc/profile.d/conda.sh"
 conda activate jax-ai-stack
