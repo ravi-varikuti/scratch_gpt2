@@ -1,56 +1,68 @@
-# Pure-JAX GPT Pretraining & Ablation Lab
+# Pure-JAX LLM Pretraining & Scaling Laws Lab
 
-A minimal, framework-free **pure-JAX** LLM pretraining codebase designed to deeply understand what actually matters in pretraining (optimization, stability, modern architecture upgrades, $\mu$P, and Chinchilla scaling) while practicing modern JAX (`vmap`, `lax.scan`, `jax.sharding`, mixed precision) on multi-GPU Slurm clusters (V100, A100, H200).
+A minimal, framework-free **pure-JAX** LLM pretraining codebase (no Flax/Equinox/Hydra) built to study what actually matters in modern pretraining — optimization, modern Transformer upgrades, $\mu$P zero-shot LR transfer, Chinchilla IsoFLOP scaling laws, critical batch size, GQA/WSD, and GPU Roofline systems engineering.
+
+![Chinchilla IsoFLOP Scaling Laws](figures/scaling_laws_publication.png)
+
+---
+
+## Highlights & Empirical Findings (60+ Controlled Runs on FineWeb-Edu)
+
+Full tables and lab notes live in **[EXPERIMENTS.md](EXPERIMENTS.md)**.
+
+| Round | Experiment | Key Empirical Result |
+| :---: | :--- | :--- |
+| **1** | **Optimization & GPT-2 → Mini-Llama** (`51M`, 1B tok) | Vanilla GPT-2 (`3.7009`) → **RoPE (`-0.090`) + QK-Norm (`-0.057`) + SwiGLU (`-0.023`) + RMSNorm + `lr=1e-3`** → **`3.4880`** (**`-0.213` nats**, ~20% lower PPL). |
+| **2** | **SP vs. $\mu$P Zero-Shot LR Transfer** (`d256 → d1024`) | Standard Parameterization optimal LR drifted left by exact $1/d_{\text{model}}$ (`4e-3 → 2e-3 → 1e-3`); **$\mu$P** stayed vertically locked at `4e-3` across a 4× width jump. |
+| **3** | **Chinchilla IsoFLOP Scaling** ($3\times10^{16} \to 10^{18}$ FLOPs) | Fitted 3 IsoFLOP valleys and predicted $C_4 = 10^{18}$ (`3.3×` extrapolation) **before training**: predicted **`3.2665`**, measured **`3.2681`** (`124M` × `1.97B` tok, **`0.05%` error**!). |
+| **4** | **Critical Batch Size** (`32k → 512k` tok/step) | Clean sweet spot at **`64k–128k`** tok/step (`3.5985` / `3.6102`); sharp cliff past $B_{\text{crit}}$ at `256k` (`3.7529`) and `512k` (`3.9731`) invariant to LR. |
+| **5** | **GQA & WSD Schedule** (`655M` tok) | `GQA (kv=2)` gave **4× smaller KV-cache**; `WSD` enabled horizon-free training. |
+| **Sys** | **Roofline & KV-Cached Decoding** | Static `jax.lax.scan` KV-cache jumped V100 decode **`101 → 801 tok/s` (`8×`)**; cuDNN FlashAttention + Selective Remat on A100 hit **`6.04×`** over V100. |
 
 ---
 
 ## 1. Repository Layout
 
 ```text
-my_llm/
+.
 ├── config.py              # Frozen dataclasses (GPTConfig, TrainConfig) + inheriting YAML loader
-├── model.py               # Pure-JAX Transformer (scanned blocks + RMSNorm, RoPE, SwiGLU, QK-Norm flags)
-├── optim.py               # Warmup cosine AdamW, key-name weight decay mask, FP16 dynamic loss scaler, grad accum
-├── data.py                # Zero-copy np.memmap ShardedTokenLoader (single-node & multi-node disjoint offsets)
-├── prepare_data.py        # Multithreaded tiktoken pre-tokenizer (local data.txt or FineWeb-Edu 10BT -> uint16 .bin)
-├── train.py               # Modern JAX SPMD training loop (Mesh + NamedSharding), W&B logging, atomic checkpoints
-├── experiments/           # Git-tracked YAML configs inheriting from baseline.yaml (Suite A & Suite B)
-└── slurm/                 # Slurm cluster scripts (data prep, run_exp.sbatch, V100/A100/H200)
+├── model.py               # Pure-JAX Transformer (vmap/lax.scan, RMSNorm, RoPE, SwiGLU, QK-Norm, GQA, muP, FlashAttn)
+├── optim.py               # Cosine & WSD AdamW, key-name weight decay mask, muP multi_transform, FP16 loss scaler
+├── data.py                # Zero-copy np.memmap ShardedTokenLoader with exact multi-host resume state
+├── prepare_data.py        # Multithreaded tiktoken pre-tokenizer (local text or FineWeb-Edu 10BT -> uint16 .bin)
+├── train.py               # Modern JAX SPMD loop (Mesh + NamedSharding), exact resume, FLOPs & W&B logging
+├── generate.py            # Static KV-cached autoregressive text generator fused inside jax.lax.scan
+├── fit_scaling_law.py     # IsoFLOP parabola & Chinchilla power-law fitter
+├── bench_tricks.py        # Standalone V100/A100 micro-benchmark (selective remat, fused matmuls, FlashAttn, chunked CE)
+├── summarize.py           # W&B API leaderboard puller (Markdown & CSV)
+├── experiments/           # Inheriting YAML configs for every round (baseline, mup, scaling, batch_size, round5, flagship)
+├── figures/               # Publication-grade scaling-law plots & plotting script
+├── slurm/                 # Multi-GPU / multi-node Slurm launchers (V100, A100, H200) + free_gpus.py
+├── EXPERIMENTS.md         # Complete lab notebook across Rounds 1–5
+└── reading_list.bib       # Core pretraining & scaling-law papers (BibTeX)
 ```
 
 ---
 
-## 2. Key Engineering & JAX Design Choices
+## 2. Key JAX & Systems Patterns
 
-### Model & Memory (`model.py`)
-* **Stacked layers (`vmap` + `lax.scan`):** `init_gpt_params` uses `jax.vmap` to give every block weight a leading `(n_layers, ...)` axis, and `gpt_forward` uses `jax.lax.scan` over `params["blocks"]`. XLA compiles **one** transformer block instead of unrolling `n_layers` copies.
-* **Tensor Core vocab padding:** `vocab_size = 50304` (GPT-2’s `50257` rounded up to a multiple of 64) keeps the output projection aligned for V100/A100 Tensor Cores.
-* **Mixed precision (V100 FP16 vs. A100 BF16):**
-  * Master weights always stay in `float32`. `gpt_forward` casts weights to `compute_dtype` (`float16` on V100, `bfloat16` on A100) on the fly.
-  * **LayerNorm / RMSNorm, RoPE rotations, attention softmax, and final logits** stay in `float32` so reductions and squaring never overflow FP16 (`max = 65,504`) or lose mantissa precision.
-* **Activation checkpointing (`use_remat`):** Wraps each scanned block in `jax.checkpoint(block_fn, static_argnums=(2,))` to trade ~25–30% extra compute for 5–10× lower activation VRAM when scaling context length or depth.
-
-### Optimization & Stability (`optim.py`)
-* **Warmup Cosine Decay:** Linearly ramps LR `0 → peak_lr` over `warmup_steps` (lets Adam’s variance estimate $v_t$ stabilize), then cosine-decays to `0.1 × peak_lr`.
-* **Decoupled AdamW + Weight Decay Masking:** Applies `weight_decay` only to weight matrices and embeddings — never to biases (`b1, b2`) or norm gains/biases (`gamma*, beta*, q_gamma, k_gamma`). Because `vmap` stacks 1D biases to shape `(n_layers, D)` (`ndim == 2`), `make_weight_decay_mask` checks **pytree leaf key names** via `tree_map_with_path` rather than `arr.ndim >= 2`.
-* **Dynamic FP16 Loss Scaling (V100):** Multiplies loss by `scale` (starting at `65536.0`) before backprop to prevent small FP16 gradients from underflowing to `0`, then unscales in `float32`. If any gradient is non-finite (`inf`/`nan`), `jnp.where(grads_finite, new, old)` skips the update cleanly inside `jit` and halves `scale`. Automatically becomes a no-op (`scale = 1.0`) for `float32` and `bfloat16` (A100).
-* **Gradient Accumulation (`lax.scan`):** Accumulates microbatch gradients in `float32` across `grad_accum_steps` so you can keep **global `tokens/step` fixed** across different GPU counts/VRAM sizes:
-  $$\text{tokens/step} = \text{micro\_batch\_size} \times \text{grad\_accum\_steps} \times \text{seq\_len}$$
-
-### Modern Multi-GPU & Multi-Node JAX (`train.py`)
-* Replaces legacy `jax.pmap` with **`Mesh` + `NamedSharding` + `PartitionSpec`**:
-  * `replicated = NamedSharding(mesh, P())` for `params`, `opt_state`, `scaler`.
-  * `batch_sharding = NamedSharding(mesh, P(None, "data", None))` shards only the `micro_batch_size` axis across GPUs.
-  * XLA’s GSPMD compiler automatically inserts NCCL `AllReduce` on gradients and loss.
-* Under multi-node Slurm (`srun`, `SLURM_NTASKS > 1`), `jax.distributed.initialize()` connects hosts automatically, and `jax.make_array_from_process_local_data` stitches each host’s local batch slice into one global sharded array.
-
-### Zero-Copy Pre-Tokenized Data (`prepare_data.py` & `data.py`)
-* `prepare_data.py` streams `HuggingFaceFW/fineweb-edu` (`sample-10BT`), tokenizes using `tiktoken`’s multithreaded Rust backend (`encode_ordinary_batch`), and writes `uint16` shards (`val_0000.bin`, `train_0001.bin`, …; 100M tokens = 200 MB each).
-* `ShardedTokenLoader` uses `np.memmap` for zero-copy sequential streaming (100% token coverage with zero repeats in 1 epoch; disjoint offsets across multi-node hosts). Validation uses `sample_random_batch()` on `val_0000.bin`.
+* **Stacked layers (`vmap` + `lax.scan`):** `params["blocks"]` has leading shape `(n_layers, ...)`, so XLA compiles **one** transformer block instead of unrolling `n_layers` copies.
+* **Modern SPMD (`Mesh` + `NamedSharding`):** Zero `pmap` boilerplate — `batch_sharding = NamedSharding(mesh, P(None, "data", None))` shards microbatches across 1–16+ GPUs (single-node or multi-node via `jax.distributed.initialize()`), and XLA inserts NCCL `AllReduce` automatically.
+* **Mixed precision:** Master weights stay `float32`; matmuls run in `float16` (V100 + dynamic loss scaling) or `bfloat16` (A100/H200 + cuDNN FlashAttention), while LayerNorm/RMSNorm, RoPE, softmax, and logits stay `float32`.
+* **Key-name weight decay & $\mu$P masking:** Uses `jax.tree_util.tree_map_with_path` (not `arr.ndim >= 2`, which misfires on `vmap`-stacked 1D biases) and `optax.multi_transform` for $\mu$P `1/width` hidden LR scaling.
+* **Exact resumable checkpointing:** Atomically saves `step`, `params`, `opt_state`, `scaler`, `train_loader` `(shard_idx, base_pos)`, `val_loader` RNG state, and `wandb_run_id` (`resume="allow"`).
 
 ---
 
 ## 3. Quickstart
+
+### Install
+```bash
+git clone https://github.com/ravi-varikuti/scratch_gpt2.git
+cd scratch_gpt2
+pip install -r requirements.txt
+```
+*(Install the CUDA-enabled `jax[cuda12]` wheel matching your GPU driver.)*
 
 ### Local GPU Smoke Test
 ```bash
@@ -59,84 +71,42 @@ python prepare_data.py --dataset local --out_dir data/local
 
 # 2. Run a 20-step smoke test with any YAML config + CLI overrides
 python train.py \
-  --config experiments/b5_mini_llama.yaml \
+  --config experiments/baseline_v2.yaml \
   --data_dir data/local --n_layers 4 --d_model 128 --hidden_dim 352 \
   --num_heads 4 --seq_len 64 --micro_batch_size 8 --grad_accum_steps 2 \
   --max_steps 20 --no_wandb
 ```
 
-### Slurm Cluster Setup & Data Prep (One-Time)
+### Pre-Tokenize FineWeb-Edu (`sample-10BT`) & Train on Slurm
 ```bash
-git clone https://github.com/ravi-varikuti/scratch_gpt2.git
-cd scratch_gpt2
-
-# One-time W&B login
-wandb login
-
-# Stream & tokenize FineWeb-Edu 10BT onto /scratch/$USER/my_llm_data/fineweb_edu (~20 GB, ~1 hr on 16 CPUs)
+# Stream & tokenize 10B tokens into uint16 .bin shards (~20 GB on /scratch)
 sbatch slurm/prepare_data.sbatch
-tail -f logs/prep_fineweb_*.out
-```
 
-### Running Experiments on Slurm
-Use [slurm/run_exp.sbatch](slurm/run_exp.sbatch) with any YAML in `experiments/`:
-
-```bash
-# Single experiment (2x V100 FP16)
+# Launch any YAML experiment (supports single-node & multi-node via srun)
 sbatch --job-name=b5_mini_llama slurm/run_exp.sbatch experiments/b5_mini_llama.yaml
 
-# Run on A100 with native BF16 (just override --gres and --dtype)
-sbatch --job-name=b5_a100 --gres=gpu:a100:2 slurm/run_exp.sbatch experiments/b5_mini_llama.yaml --dtype bfloat16
+# Run on A100/H200 with native BF16 + FlashAttention
+sbatch --gres=gpu:a100:2 slurm/run_exp.sbatch experiments/flagship_320m.yaml
+```
 
-# Submit all Suite A + Suite B ablations at once (skips baseline.yaml)
-for cfg in experiments/a[0-9]*.yaml experiments/b[0-9]*.yaml; do
-  name=$(basename "$cfg" .yaml)
-  sbatch --job-name="$name" slurm/run_exp.sbatch "$cfg"
-done
+### Generate Text (KV-Cached `lax.scan` Decoding)
+```bash
+python generate.py --self_test   # Verify KV-cache matches full gpt_forward to ~1e-7
+
+python generate.py \
+  --config experiments/scaling/n85m.yaml \
+  --ckpt /path/to/latest.pkl \
+  --prompt "In physics, the law of conservation of energy states that" \
+  --max_new_tokens 150 --temperature 0.8 --top_k 40
+```
+
+### Pull W&B Leaderboards Locally
+```bash
+python summarize.py                          # List all W&B groups
+python summarize.py --group isoflop_c4_1e18  # Sorted Markdown leaderboard
 ```
 
 ---
 
-## 4. Experiment Matrix
-
-**Baseline (`experiments/baseline.yaml`):** Vanilla GPT-2 (`8L, 512D, 8H, H=2048`, **~51M params**), `seq_len=512`, `65,536` tokens/step (`32 × 4 × 512`), `15,000` steps (**~1B tokens**, Chinchilla-optimal ~20 tok/param), `lr=3e-4`, `wd=0.1`, `beta2=0.95`, `warmup=200`.
-
-### Suite A — Optimization & Stability
-| Config | Override vs. Baseline | Question Answered |
-| :--- | :--- | :--- |
-| `a1_lr_6e-4.yaml` | `learning_rate: 6e-4` | Is `3e-4` under-training a 51M model? |
-| `a1_lr_1e-3.yaml` | `learning_rate: 1e-3` | Near-optimal LR for ~50M scale? |
-| `a1_lr_2e-3.yaml` | `learning_rate: 2e-3` | Where is the edge of stability / divergence? |
-| `a2_wd_0.yaml` | `weight_decay: 0.0` | Does weight decay improve 1-epoch `val/loss`? |
-| `a3_beta2_0999.yaml` | `beta2: 0.999` | Why do modern LLMs use `0.95` over `0.999`? |
-| `a3_no_warmup.yaml` | `warmup_steps: 0` | What happens to early `grad_norm` & loss without warmup? |
-| `a4_no_res_init.yaml` | `use_residual_init: false` | Does GPT-2’s $1/\sqrt{2L}$ init scaling matter? |
-
-### Suite B — GPT-2 → Modern LLM ("Mini-Llama")
-| Config | Override vs. Baseline | Question Answered |
-| :--- | :--- | :--- |
-| `b1_rmsnorm.yaml` | `use_rmsnorm: true` | LayerNorm → RMSNorm (speed & quality) |
-| `b2_rope.yaml` | `use_rope: true` | Learned `pos_emb` → Rotary Position Embeddings |
-| `b3_swiglu.yaml` | `use_swiglu: true, hidden_dim: 1408` | GELU → SwiGLU gated MLP (iso-param) |
-| `b4_qk_norm.yaml` | `use_qk_norm: true` | RMSNorm on `Q, K` before attention logits |
-| `b5_mini_llama.yaml` | All 4 combined (`hidden_dim: 1408`) | Total gain of modern LLM stack at `lr=3e-4` |
-| `b6_mini_llama_lr1e-3.yaml` | All 4 combined + `lr: 1e-3` | Does QK-Norm + modern arch unlock higher LR? |
-
-### Adding a New Ablation
-Create a 4-line YAML in `experiments/` inheriting from `baseline.yaml` (or any other config):
-```yaml
-base: b5_mini_llama.yaml
-run_name: b7_mini_llama_lr2e-3
-train:
-  learning_rate: 2.0e-3
-```
-Unknown keys raise a `ValueError` immediately at startup.
-
----
-
-## 5. Reading Your W&B Dashboard
-* **`val/loss` vs. `tokens_seen`:** Primary metric for fair comparison across architectures, LRs, and batch sizes.
-* **`train/loss` vs. `val/loss`:** Should sit nearly on top of each other during 1-epoch FineWeb-Edu pretraining.
-* **`train/grad_norm`:** Healthy runs settle around `0.3–1.2`. Repeated spikes `> 3–5` signal LR instability (compare `a1_lr_2e-3` vs. `b4_qk_norm`).
-* **`train/loss_scale` & `train/skipped`:** Occasional skipped steps early in FP16 are normal; frequent skips mean numerical instability.
-* **`perf/tokens_per_sec`:** Tracks hardware efficiency across V100 / A100 / multi-node runs.
+## License
+[MIT](LICENSE)

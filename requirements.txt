@@ -1,0 +1,8 @@
+jax>=0.4.30
+optax>=0.2.2
+numpy>=1.26.0
+pyyaml>=6.0
+tiktoken>=0.7.0
+datasets>=2.20.0
+wandb>=0.17.0
+matplotlib>=3.8.0
