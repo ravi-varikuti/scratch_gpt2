@@ -2,7 +2,7 @@
 
 A minimal, framework-free **pure-JAX** LLM pretraining codebase (no Flax/Equinox/Hydra) built to study what actually matters in modern pretraining — optimization, modern Transformer upgrades, $\mu$P zero-shot LR transfer, Chinchilla IsoFLOP scaling laws, critical batch size, GQA/WSD, and GPU Roofline systems engineering.
 
-![Chinchilla IsoFLOP Scaling Laws](figures/scaling_laws_publication.png)
+![Chinchilla IsoFLOP Scaling Laws](figures/fig3_chinchilla_scaling.png)
 
 ---
 
@@ -18,6 +18,17 @@ Full tables and lab notes live in **[EXPERIMENTS.md](EXPERIMENTS.md)**.
 | **4** | **Critical Batch Size** (`32k → 512k` tok/step) | Clean sweet spot at **`64k–128k`** tok/step (`3.5985` / `3.6102`); sharp cliff past $B_{\text{crit}}$ at `256k` (`3.7529`) and `512k` (`3.9731`) invariant to LR. |
 | **5** | **GQA & WSD Schedule** (`655M` tok) | `GQA (kv=2)` gave **4× smaller KV-cache**; `WSD` enabled horizon-free training. |
 | **Sys** | **Roofline & KV-Cached Decoding** | Static `jax.lax.scan` KV-cache jumped V100 decode **`101 → 801 tok/s` (`8×`)**; cuDNN FlashAttention + Selective Remat on A100 hit **`6.04×`** over V100. |
+
+### Visual Summary of All Rounds
+
+**Round 1 — Optimization & Architecture Ladder**
+![Round 1 Ablations](figures/fig1_ablations_r1.png)
+
+**Round 2 — Standard Parameterization vs. $\mu$P Zero-Shot LR Transfer**
+![SP vs muP Transfer](figures/fig2_mup_transfer.png)
+
+**Round 4 & Systems — Critical Batch Size Cliff & V100 vs. A100 FlashAttention Roofline**
+![Critical Batch Size and Roofline](figures/fig4_batch_and_roofline.png)
 
 ---
 
