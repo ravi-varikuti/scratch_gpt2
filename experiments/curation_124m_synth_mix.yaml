@@ -1,0 +1,4 @@
+# Run C (Real + NVIDIA Synthetic): 50% FineWeb-Edu + 20% FineMath + 15% Real Robotics + 15% Nemotron Synthetic
+base: curation_124m_base.yaml
+run_name: curation_124m_synth_mix
+data_dir: /scratch/$USER/my_llm_data/mix_synth_1b

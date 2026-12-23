@@ -1,0 +1,4 @@
+# Run B (Real Curated Mix): 55% FineWeb-Edu + 25% FineMath + 20% Real Robotics
+base: curation_124m_base.yaml
+run_name: curation_124m_real_mix
+data_dir: /scratch/$USER/my_llm_data/mix_real_1b

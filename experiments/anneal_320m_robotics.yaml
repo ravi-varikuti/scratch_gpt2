@@ -1,0 +1,23 @@
+# Mid-training / WSD Annealing on top of the 322M flagship checkpoint (val_loss 2.8141)
+# Upgrades the 322M backbone with 1B tokens of curated Robotics + Math + NVIDIA Synthetic data
+# before attaching SigLIP in Phase 2 (VLM Alignment).
+base: flagship_320m.yaml
+group: anneal_320m
+run_name: anneal_320m_robotics_1b
+data_dir: /scratch/$USER/my_llm_data/mix_synth_1b
+init_from: ~/ckpts/flagship_320m_fineweb10b.pkl
+
+model:
+  use_remat: true           # Fastest + fits comfortably on 1x L40 48GB or 1x A100 80GB
+
+train:
+  micro_batch_size: 16
+  grad_accum_steps: 8       # 16 * 8 * 1024 = 131,072 tokens/step
+  max_steps: 7630           # 7,630 * 131,072 = 1.00B annealing tokens
+  warmup_steps: 200
+  learning_rate: 1.5e-3     # Lower peak muP base LR for mid-training stability
+  lr_schedule: wsd
+  wsd_decay_frac: 0.3       # Last 30% linearly decays to 0 (classic WSD cooldown)
+  log_every: 20
+  val_every: 250
+  val_batches: 10

@@ -130,7 +130,7 @@ def load_experiment_yaml(path: str) -> dict:
     _validate_fields(cfg.get("train", {}), TrainConfig, "train")
 
     # Expand $USER / ~ in paths
-    for key in ("data_dir", "ckpt_dir"):
+    for key in ("data_dir", "ckpt_dir", "init_from"):
         if key in cfg and isinstance(cfg[key], str):
             cfg[key] = os.path.expanduser(os.path.expandvars(cfg[key]))
 

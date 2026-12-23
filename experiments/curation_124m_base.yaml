@@ -1,0 +1,40 @@
+# Base config for Phase 1 Data-Curation Ablation (124M Mini-Llama, 1B tokens, BF16 + FlashAttn)
+# Designed to run in ~1.5-2.5 hrs on 1x A100 80GB or 1x L40 48GB.
+project: jax-gpt-ablations
+group: curation_124m
+
+model:
+  vocab_size: 50304
+  seq_len: 1024
+  d_model: 768
+  hidden_dim: 2048          # ~8/3 * 768 (SwiGLU)
+  num_heads: 12
+  num_kv_heads: 4           # GQA 3x smaller KV-cache
+  n_layers: 12
+  dtype: bfloat16
+  use_residual_init: true
+  use_remat: true           # Selective remat + FlashAttn is fastest on A100/L40
+  use_flash_attn: true
+  use_rmsnorm: true
+  use_rope: true
+  use_swiglu: true
+  use_qk_norm: true
+  use_mup: true
+  mup_base_width: 256       # m = 768 / 256 = 3.0 -> hidden LR = 1.33e-3
+
+train:
+  seed: 0
+  micro_batch_size: 16
+  grad_accum_steps: 4       # 16 * 4 * 1024 = 65,536 tokens/step (critical batch sweet spot)
+  max_steps: 15258          # 15,258 * 65,536 = 1.00B tokens
+  warmup_steps: 300
+  learning_rate: 4.0e-3     # muP base LR
+  min_lr_ratio: 0.1
+  lr_schedule: cosine
+  weight_decay: 0.1
+  beta1: 0.9
+  beta2: 0.95
+  grad_clip: 1.0
+  log_every: 20
+  val_every: 500
+  val_batches: 10

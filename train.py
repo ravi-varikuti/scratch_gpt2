@@ -13,8 +13,10 @@ Example (local smoke test):
       --grad_accum_steps 2 --max_steps 100 --val_every 25 --no_wandb
 """
 import argparse
+import glob
 import os
 import pickle
+import re
 import time
 import numpy as np
 
@@ -86,6 +88,7 @@ def parse_args():
     # Data & I/O
     p.add_argument("--data_dir", type=str, default=None)
     p.add_argument("--ckpt_dir", type=str, default=None)
+    p.add_argument("--init_from", type=str, default=None, help="Load weights only (fresh optimizer) for mid-training / annealing")
     p.add_argument("--resume", action="store_true")
     p.add_argument("--project", type=str, default=None)
     p.add_argument("--group", type=str, default=None)
@@ -164,14 +167,17 @@ def resolve_configs(args):
     data_dir = args.data_dir or exp.get("data_dir", "data/local")
     default_ckpt = os.path.join("checkpoints", run_name or "default")
     ckpt_dir = args.ckpt_dir or exp.get("ckpt_dir", default_ckpt)
-    return model_cfg, train_cfg, run_name, project, group, data_dir, ckpt_dir
+    init_from = args.init_from or exp.get("init_from")
+    if isinstance(init_from, str):
+        init_from = os.path.expanduser(os.path.expandvars(init_from))
+    return model_cfg, train_cfg, run_name, project, group, data_dir, ckpt_dir, init_from
 
 
 def main():
     args = parse_args()
     setup_distributed()
 
-    model_cfg, train_cfg, run_name, project, group, data_dir, ckpt_dir = resolve_configs(args)
+    model_cfg, train_cfg, run_name, project, group, data_dir, ckpt_dir, init_from = resolve_configs(args)
 
     is_main = jax.process_index() == 0
     num_devices = jax.device_count()
@@ -218,6 +224,15 @@ def main():
         ) = load_checkpoint(ckpt_path, replicated)
         if is_main:
             print(f"Resumed from {ckpt_path} at step {start_step} (wandb_id={resumed_wandb_id})")
+    elif init_from and os.path.exists(init_from):
+        with open(init_from, "rb") as f:
+            init_ckpt = pickle.load(f)
+        # Always restore master weights in float32 for stable mixed-precision updates
+        init_params = jax.tree_util.tree_map(lambda a: jnp.asarray(a, dtype=jnp.float32), init_ckpt["params"])
+        params = jax.device_put(init_params, replicated)
+        opt_state = jax.device_put(tx.init(params), replicated)
+        if is_main:
+            print(f"Initialized weights from {init_from} (fresh optimizer, step=0)")
 
     total_params = count_params(params)
     non_emb_params = count_non_emb_params(params)
@@ -275,6 +290,26 @@ def main():
         train_loader.load_state_dict(resumed_train_loader_state)
     if resumed_val_loader_state is not None:
         val_loader.load_state_dict(resumed_val_loader_state)
+
+    # Optional multi-domain held-out validation shards: val_<domain>_*.bin
+    domain_val_loaders = {}
+    for p_path in sorted(glob.glob(os.path.join(data_dir, "val_*_*.bin"))):
+        m = re.match(r"^val_([a-zA-Z0-9]+)_\d+\.bin$", os.path.basename(p_path))
+        if m:
+            domain = m.group(1)
+            if domain not in domain_val_loaders:
+                domain_val_loaders[domain] = ShardedTokenLoader(
+                    data_dir=data_dir,
+                    split=f"val_{domain}",
+                    seq_len=model_cfg.seq_len,
+                    local_micro_batch_size=local_micro_B,
+                    grad_accum_steps=1,
+                    seed=train_cfg.seed + 1000 + len(domain_val_loaders),
+                    process_index=jax.process_index(),
+                    process_count=num_hosts,
+                )
+    if is_main and domain_val_loaders:
+        print(f"Multi-domain validation enabled: {sorted(domain_val_loaders.keys())}")
 
     # -----------------------
     # W&B (main host only; stitches seamlessly on Slurm requeue via id + resume="allow")
@@ -359,18 +394,29 @@ def main():
                 val_losses.append(float(eval_step(params, vx_g, vy_g)))
             val_loss = float(np.mean(val_losses))
 
+            domain_losses = {}
+            for dom, d_loader in domain_val_loaders.items():
+                d_vals = []
+                for _ in range(train_cfg.val_batches):
+                    vx, vy = d_loader.sample_random_batch()
+                    vx_g = jax.make_array_from_process_local_data(eval_batch_sharding, vx[0])
+                    vy_g = jax.make_array_from_process_local_data(eval_batch_sharding, vy[0])
+                    d_vals.append(float(eval_step(params, vx_g, vy_g)))
+                domain_losses[dom] = float(np.mean(d_vals))
+
             if is_main:
-                print(f"--- step {step:6d} | val_loss {val_loss:.4f} ---")
+                dom_str = "".join(f" | {d} {v:.4f}" for d, v in domain_losses.items())
+                print(f"--- step {step:6d} | val_loss {val_loss:.4f}{dom_str} ---")
                 if wandb_run is not None:
                     tokens_seen = (step + 1) * tokens_per_step
-                    wandb_run.log(
-                        {
-                            "val/loss": val_loss,
-                            "tokens_seen": tokens_seen,
-                            "flops": 6.0 * non_emb_params * tokens_seen,
-                        },
-                        step=step,
-                    )
+                    log_dict = {
+                        "val/loss": val_loss,
+                        "tokens_seen": tokens_seen,
+                        "flops": 6.0 * non_emb_params * tokens_seen,
+                    }
+                    for d, v in domain_losses.items():
+                        log_dict[f"val/{d}"] = v
+                    wandb_run.log(log_dict, step=step)
                 save_checkpoint(
                     ckpt_path,
                     step + 1,

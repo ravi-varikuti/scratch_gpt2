@@ -1,0 +1,4 @@
+# Run A (Control): 100% FineWeb-Edu, evaluated on all 4 held-out domain val shards
+base: curation_124m_base.yaml
+run_name: curation_124m_control
+data_dir: /scratch/$USER/my_llm_data/mix_control_1b
