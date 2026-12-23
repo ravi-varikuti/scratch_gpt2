@@ -57,17 +57,7 @@ Full tables and lab notes live in **[EXPERIMENTS.md](EXPERIMENTS.md)**.
 
 ---
 
-## 2. Key JAX & Systems Patterns
-
-* **Stacked layers (`vmap` + `lax.scan`):** `params["blocks"]` has leading shape `(n_layers, ...)`, so XLA compiles **one** transformer block instead of unrolling `n_layers` copies.
-* **Modern SPMD (`Mesh` + `NamedSharding`):** Zero `pmap` boilerplate — `batch_sharding = NamedSharding(mesh, P(None, "data", None))` shards microbatches across 1–16+ GPUs (single-node or multi-node via `jax.distributed.initialize()`), and XLA inserts NCCL `AllReduce` automatically.
-* **Mixed precision:** Master weights stay `float32`; matmuls run in `float16` (V100 + dynamic loss scaling) or `bfloat16` (A100/H200 + cuDNN FlashAttention), while LayerNorm/RMSNorm, RoPE, softmax, and logits stay `float32`.
-* **Key-name weight decay & $\mu$P masking:** Uses `jax.tree_util.tree_map_with_path` (not `arr.ndim >= 2`, which misfires on `vmap`-stacked 1D biases) and `optax.multi_transform` for $\mu$P `1/width` hidden LR scaling.
-* **Exact resumable checkpointing:** Atomically saves `step`, `params`, `opt_state`, `scaler`, `train_loader` `(shard_idx, base_pos)`, `val_loader` RNG state, and `wandb_run_id` (`resume="allow"`).
-
----
-
-## 3. Quickstart
+## 2. Quickstart
 
 ### Install
 ```bash
