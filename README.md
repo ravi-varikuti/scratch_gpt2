@@ -17,6 +17,7 @@ Full tables and lab notes live in **[EXPERIMENTS.md](EXPERIMENTS.md)**.
 | **3** | **Chinchilla IsoFLOP Scaling** ($3\times10^{16} \to 10^{18}$ FLOPs) | Fitted 3 IsoFLOP valleys and predicted $C_4 = 10^{18}$ (`3.3×` extrapolation) **before training**: predicted **`3.2665`**, measured **`3.2681`** (`124M` × `1.97B` tok, **`0.05%` error**!). |
 | **4** | **Critical Batch Size** (`32k → 512k` tok/step) | Clean sweet spot at **`64k–128k`** tok/step (`3.5985` / `3.6102`); sharp cliff past $B_{\text{crit}}$ at `256k` (`3.7529`) and `512k` (`3.9731`) invariant to LR. |
 | **5** | **GQA & WSD Schedule** (`655M` tok) | `GQA (kv=2)` gave **4× smaller KV-cache**; `WSD` enabled horizon-free training. |
+| **Scale** | **Flagship 322M × 10B** (`T=1024`, GQA + $\mu$P) | **`val_loss = 2.8141`** (**PPL `16.7`**, ~2.4× lower PPL than Day-1 GPT-2 `40.5`); generates coherent physics facts at **`172 tok/s`** on 1× V100. |
 | **Sys** | **KV-Cached Decoding** | Static `jax.lax.scan` KV-cache jumped V100 decode **`101 → 801 tok/s` (`8×`)** by eliminating per-token CPU–GPU syncs. |
 
 ### Visual Summary of All Rounds

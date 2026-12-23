@@ -130,3 +130,17 @@ Running log of controlled ablations on a multi-GPU Slurm cluster (`FineWeb-Edu`,
 ### Key Takeaways
 1. **GQA (`kv=2`) vs. MQA (`kv=1`) vs. MHA (`kv=8`):** GQA gave **4× smaller KV-cache** and 12% fewer non-emb params for only `+0.035` (most of which is just the 12% param reduction — reinvesting those 3.1M params into MLP closes the gap). MQA (`kv=1`) degraded further (`+0.048`), confirming why Llama 3 / Gemma 2 choose GQA over MQA.
 2. **WSD vs. Cosine:** Linear 80/20 WSD landed `+0.031` behind Cosine (partially because last eval ran at step `9,750`, before the final 250 steps of WSD's cooldown to `0.0`), while giving horizon-free training flexibility (`1 - sqrt` cooldown closes the remaining gap in practice).
+
+---
+
+## Flagship Scale-Up — 322M × 10B FineWeb-Edu Tokens (`T = 1024`)
+
+* **Config:** [experiments/flagship_320m_v100.yaml](experiments/flagship_320m_v100.yaml) (`24L, 1024D, 16H, GQA kv=4, SwiGLU H=2816, seq_len=1024`, `322.1M` total / `270.6M` non-emb, `RMSNorm + RoPE + QK-Norm + fixed muP`)
+* **Budget:** `38,000` steps × `262,144` tok/step = **`9.96B` tokens** ($1.62 \times 10^{19}$ FLOPs, ~37 tok/non-emb param)
+* **Result:** Final **`val_loss = 2.8141`** (**PPL `16.7`**, down from `40.5` on Day-1 GPT-2), decoded at **`171.7 tok/s`** via fused `jax.lax.scan` static KV-cache on 1× V100.
+* **Scaling-law note:** Beat the `T=512` scaling-law extrapolation (`2.916–2.949`) by ~`0.10` nats due to 2× longer context (`seq_len=1024`).
+
+### Sample Generation Progression (Prompt: *"In physics, the law of conservation of energy states that"*)
+* **Day-1 Vanilla GPT-2 (`51M`, `val_loss 3.70`):** *"when the universe has been divided into three groups, there is a single unit... The first group of galaxies to be shown is the LHC. This has been called the LHC..."*
+* **Round 3 `c4_n85m` (`124M`, `val_loss 3.27`):** *"any mass can only exist in a state of constant conservation of energy that is in equilibrium with the rest of the universe... the universe is a closed system..."*
+* **Flagship (`322M × 10B`, `val_loss 2.81`):** *"nothing is wasted or destroyed. You cannot create or destroy energy... It was found in a law called the Second Law of Thermodynamics... In physics, energy is measured in joules..."*
