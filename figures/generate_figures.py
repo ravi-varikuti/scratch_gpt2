@@ -6,7 +6,7 @@ Outputs (saved in figures/):
   - fig1_ablations_r1.png       : Round 1 optimization & GPT-2 -> Mini-Llama ladder
   - fig2_mup_transfer.png       : Round 2 SP vs. muP zero-shot LR transfer (d256 -> d1024)
   - fig3_chinchilla_scaling.png : Round 3 IsoFLOP valleys + verified C4=1e18 prediction (0.05% error)
-  - fig4_batch_and_roofline.png : Round 4 Critical Batch Size cliff + V100 vs. A100 FlashAttn roofline
+  - fig4_batch_and_gqa_wsd.png  : Round 4 Critical Batch Size cliff + Round 5 GQA & WSD comparison
 """
 from pathlib import Path
 import numpy as np
@@ -299,7 +299,7 @@ def make_fig3():
 
 
 # =============================================================================
-# Figure 4: Round 4 Critical Batch Size + GPU Roofline (V100 vs A100 FlashAttn)
+# Figure 4: Round 4 Critical Batch Size + Round 5 GQA & WSD Tradeoffs
 # =============================================================================
 def make_fig4():
     fig, axes = plt.subplots(1, 2, figsize=(10.4, 4.2))
@@ -332,32 +332,33 @@ def make_fig4():
     ax.set_title("a. Critical Batch Size (51M Mini-Llama, A100 BF16)", loc="left")
     ax.grid(True, alpha=0.8)
 
-    # Panel B: GPU Roofline Benchmark (322M, B=8, T=1024, L=24)
+    # Panel B: Round 5 GQA & WSD Practical Tradeoffs (655M tokens)
     ax = axes[1]
-    setups = [
-        "1x V100\n(einsum + remat)",
-        "1x A100\n(einsum + remat)",
-        "1x A100\n(FlashAttn, no remat)",
-        "1x A100\n(FlashAttn + sel. remat)",
+    runs = [
+        "GQA (kv=2) + WSD\n4x smaller KV",
+        "MQA (kv=1) + Cosine\n8x smaller KV",
+        "GQA (kv=2) + Cosine\n4x smaller KV",
+        "MHA (kv=8) + WSD\nhorizon-free LR",
+        "MHA (kv=8) + Cosine\n(anchor)",
     ]
-    tok_s = [9.239, 31.703, 50.319, 55.846]  # k tok/s
-    mults = ["1.00x", "3.43x", "5.45x", "6.04x"]
-    bar_cols = [MUTED, SKY, COBALT, EMERALD]
+    losses = [3.6529, 3.6466, 3.6336, 3.6294, 3.5985]
+    deltas = ["+0.054", "+0.048", "+0.035", "+0.031", "anchor"]
+    bar_cols = [VIOLET, VERMILION, COBALT, SKY, EMERALD]
 
-    y = np.arange(len(setups))
-    ax.barh(y, tok_s, height=0.56, color=bar_cols, zorder=3)
-    for idx, (v, m) in enumerate(zip(tok_s, mults)):
-        ax.text(v + 1.0, idx, f"{v:.1f}k tok/s  ({m})", va="center", ha="left",
-                fontsize=8.4, fontweight="bold" if idx == 3 else "normal", color=NAVY)
+    y = np.arange(len(runs))
+    ax.barh(y, losses, height=0.56, color=bar_cols, zorder=3)
+    for idx, (v, d) in enumerate(zip(losses, deltas)):
+        ax.text(v + 0.004, idx, f"{v:.4f}  ({d})", va="center", ha="left",
+                fontsize=8.2, fontweight="bold" if idx == 4 else "normal", color=NAVY)
     ax.set_yticks(y)
-    ax.set_yticklabels(setups)
-    ax.set_xlim(0, 74)
-    ax.set_xlabel("Throughput per GPU (k tokens / sec)")
-    ax.set_title("b. Systems Roofline (322M, T=1024, L=24)", loc="left")
+    ax.set_yticklabels(runs)
+    ax.set_xlim(3.50, 3.74)
+    ax.set_xlabel("Validation Loss @ 655M tokens (lower is better)")
+    ax.set_title("b. Round 5: GQA & WSD Practical Tradeoffs", loc="left")
     ax.grid(axis="x", alpha=0.8)
 
     fig.tight_layout()
-    fig.savefig(OUT / "fig4_batch_and_roofline.png")
+    fig.savefig(OUT / "fig4_batch_and_gqa_wsd.png")
     plt.close(fig)
 
 
