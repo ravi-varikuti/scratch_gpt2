@@ -177,12 +177,18 @@ class RoboticsVLMDataset:
                 loss_mask[ans_start:valid_len] = 1.0
         return input_ids, target_ids, loss_mask
 
+    def _load_image(self, path):
+        return load_image_for_siglip(path, self.image_size)
+
+    def _indices(self, batch_size):
+        return self.rng.integers(0, len(self.pairs), size=(batch_size,))
+
     def sample_batch(self, batch_size: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        idxs = self.rng.integers(0, len(self.pairs), size=(batch_size,))
+        idxs = self._indices(batch_size)
         imgs, in_ids, tgt_ids, masks = [], [], [], []
         for i in idxs:
             img_path, prompt, target = self.pairs[int(i)]
-            imgs.append(load_image_for_siglip(img_path, self.image_size))
+            imgs.append(self._load_image(img_path))
             inp, tgt, m = self._encode_pair(prompt, target)
             in_ids.append(inp)
             tgt_ids.append(tgt)

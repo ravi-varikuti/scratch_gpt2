@@ -1,0 +1,49 @@
+"""Offline fixture smoke test (requires cached GPT-2 tokenizer)."""
+import json
+from io import BytesIO
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from zipfile import ZipFile
+
+import numpy as np
+from PIL import Image
+
+from vlm.llava_data import ANNOTATIONS, LLaVAAlignment
+
+
+class TestAlignment(unittest.TestCase):
+    def test_alignment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            records = []
+            with ZipFile(root / "images.zip", "w") as archive:
+                for i in range(10):
+                    name = f"00000/{i:05}.jpg"
+                    buf = BytesIO()
+                    Image.new("RGB", (32, 32), (25*i, 10, 0)).save(buf, format="JPEG")
+                    archive.writestr("images/" + name, buf.getvalue())
+                    records.append({"image": name, "conversations": [
+                        {"from": "human", "value": "<image>\nDescribe this."},
+                        {"from": "gpt", "value": "red square"}]})
+            (root / ANNOTATIONS).write_text(json.dumps(records + records))
+            train, val = LLaVAAlignment.splits(root, 64, 32, 0)
+            with train.archive:
+                self.assertFalse({p[0] for p in train.pairs} & {p[0] for p in val.pairs})
+                self.assertEqual(sorted(train._indices(len(train))), list(range(len(train))))
+                im, x, y, m = train.sample_batch(2)
+                self.assertEqual(im.shape, (2, 64, 64, 3))
+                self.assertTrue(np.max(abs(im)) <= 1)
+                self.assertEqual(train.enc.decode(x[0,:np.argmax(m[0])+1].tolist()),
+                                 "User: Describe this.\nAssistant: ")
+                self.assertEqual(y[0,m[0]>0].tolist(), train.enc.encode("red square")+[train.eot])
+            subprocess.run([sys.executable, "-m", "vlm.train_vlm", "--llava_dir", tmp,
+                            "--llava_limit", "10", "--random_siglip", "--no_wandb",
+                            "--ckpt_dir", tmp, "--max_steps", "3", "--warmup_steps", "1",
+                            "--batch_size", "2", "--grad_accum", "2", "--max_text_len", "32",
+                            "--n_layers", "1", "--d_model", "64", "--hidden_dim", "128",
+                            "--num_heads", "4", "--log_every", "1", "--val_every", "2",
+                            "--val_batches", "1"], check=True)
+            self.assertTrue((root / "latest.pkl").is_file())

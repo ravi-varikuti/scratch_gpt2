@@ -55,7 +55,10 @@ def parse_args():
     p = argparse.ArgumentParser(description="Pure-JAX Robotics VLM Trainer")
     p.add_argument("--config", type=str, default=None, help="Optional YAML config (LLM + VLM settings)")
     p.add_argument("--stage", choices=["align", "sft"], default="align")
-    p.add_argument("--data_jsonl", type=str, nargs="+", required=True)
+    data = p.add_mutually_exclusive_group(required=True)
+    data.add_argument("--data_jsonl", nargs="+")
+    data.add_argument("--llava_dir", help="Directory with images.zip and LLaVA-558K JSON")
+    p.add_argument("--llava_limit", type=int, help="Seeded subset before splitting")
     p.add_argument("--llm_ckpt", type=str, default=None, help="Pretrained LLM checkpoint (.pkl)")
     p.add_argument("--vlm_ckpt", type=str, default=None, help="Stage 1 VLM checkpoint (.pkl) for Stage 2 SFT")
     p.add_argument("--siglip_repo", type=str, default="google/siglip-base-patch16-224")
@@ -92,6 +95,10 @@ def parse_args():
 
 def main():
     args = parse_args()
+    if args.llava_dir and args.stage != "align":
+        raise ValueError("LLaVA-Pretrain is only for alignment")
+    if args.llava_limit is not None and not args.llava_dir:
+        raise ValueError("--llava_limit requires --llava_dir")
     exp = load_experiment_yaml(args.config) if args.config else {}
     model_kwargs = dict(exp.get("model", {}))
     for k in ("dtype", "n_layers", "d_model", "hidden_dim", "num_heads", "num_kv_heads"):
@@ -110,6 +117,8 @@ def main():
         print(f"Loading pretrained SigLIP from {args.siglip_repo}...", flush=True)
         vis_params, vis_cfg = load_siglip_from_hf(args.siglip_repo, dtype=llm_cfg.dtype)
 
+    if vis_cfg.num_patches + args.max_text_len > llm_cfg.seq_len:
+        raise ValueError("Image and text exceed the configured context length")
     vlm_cfg = VLMConfig(llm=llm_cfg, vision=vis_cfg)
 
     # 2. Load pretrained LLM or Stage 1 VLM weights
@@ -140,14 +149,13 @@ def main():
     )
 
     # 3. Datasets
-    train_ds = RoboticsVLMDataset(
-        args.data_jsonl, stage=args.stage, image_size=vis_cfg.image_size,
-        max_text_len=args.max_text_len, split="train", seed=args.seed,
-    )
-    val_ds = RoboticsVLMDataset(
-        args.data_jsonl, stage=args.stage, image_size=vis_cfg.image_size,
-        max_text_len=args.max_text_len, split="val", seed=args.seed,
-    )
+    ds_args = dict(image_size=vis_cfg.image_size, max_text_len=args.max_text_len, seed=args.seed)
+    if args.llava_dir:
+        from vlm.llava_data import LLaVAAlignment
+        train_ds, val_ds = LLaVAAlignment.splits(args.llava_dir, limit=args.llava_limit, **ds_args)
+    else:
+        train_ds, val_ds = (RoboticsVLMDataset(args.data_jsonl, stage=args.stage, split=split, **ds_args)
+                            for split in ("train", "val"))
     print(f"Dataset pairs | train: {len(train_ds):,} | val: {len(val_ds):,}", flush=True)
 
     # 4. Stage-aware optimizer & compiled train/eval steps
@@ -217,6 +225,8 @@ def main():
 
         if step % args.log_every == 0 or step == args.max_steps - 1:
             loss_f, gnorm_f, lr_f = float(loss), float(gnorm), float(lr)
+            if not np.isfinite([loss_f, gnorm_f]).all():
+                raise FloatingPointError(f"Nonfinite loss or gradient at step {step}")
             dt = time.perf_counter() - t0
             t0 = time.perf_counter()
             print(
@@ -232,6 +242,8 @@ def main():
                 vim, vx, vy, vm = val_ds.sample_batch(args.batch_size)
                 vlosses.append(float(eval_step(params, jnp.asarray(vim), jnp.asarray(vx), jnp.asarray(vy), jnp.asarray(vm))))
             vloss = float(np.mean(vlosses))
+            if not np.isfinite(vloss):
+                raise FloatingPointError("Nonfinite validation loss")
             print(f"--- step {step:5d} | val_loss {vloss:.4f} ---", flush=True)
             if wandb_run is not None:
                 wandb_run.log({"val/loss": vloss}, step=step)
