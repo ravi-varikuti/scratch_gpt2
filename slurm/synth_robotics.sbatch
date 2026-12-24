@@ -18,10 +18,10 @@
 #   sbatch slurm/synth_robotics.sbatch
 #
 #   # 8 parallel A100 80GB jobs generating 200k embodied + 200k textbook samples total:
-#   sbatch --array=0-7 slurm/synth_robotics.sbatch nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B 200000 8
+#   sbatch --array=0-7 slurm/synth_robotics.sbatch nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16 200000 8
 #
-#   # Or 4 parallel L40 jobs with 9B:
-#   sbatch --array=0-3 --gres=gpu:l40:1 --constraint="" slurm/synth_robotics.sbatch nvidia/NVIDIA-Nemotron-Nano-9B-v2 100000 4
+#   # Or 4 parallel L40 48GB jobs with FP8 (~30 GB, native Ada FP8 Tensor Cores!):
+#   sbatch --array=0-3 --gres=gpu:l40:1 --constraint="" slurm/synth_robotics.sbatch nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-FP8 100000 4
 
 set -euo pipefail
 mkdir -p logs
@@ -29,7 +29,7 @@ export PYTHONUNBUFFERED=1
 export HF_HOME="/scratch/$USER/hf_cache"
 mkdir -p "$HF_HOME"
 
-MODEL="${1:-nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B}"
+MODEL="${1:-nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16}"
 TOTAL_SAMPLES="${2:-100000}"
 NUM_SHARDS="${3:-${SLURM_ARRAY_TASK_COUNT:-1}}"
 SHARD_ID="${SLURM_ARRAY_TASK_ID:-0}"

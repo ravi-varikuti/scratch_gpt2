@@ -296,7 +296,7 @@ def main():
     p = argparse.ArgumentParser(description="NVIDIA Nemotron Synthetic Robotics Data Generator")
     p.add_argument("--mode", choices=["embodied", "textbook"], default="embodied")
     p.add_argument("--backend", choices=["vllm", "api", "dry_run"], default="vllm")
-    p.add_argument("--model", type=str, default="nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B")
+    p.add_argument("--model", type=str, default="nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16")
     p.add_argument("--out_path", type=str, required=True, help="Output JSONL file path")
     p.add_argument("--seed_jsonl", type=str, default=None, help="Optional real robotics excerpts JSONL for textbook mode")
     p.add_argument("--num_samples", type=int, default=10_000, help="Total samples across all shards")
