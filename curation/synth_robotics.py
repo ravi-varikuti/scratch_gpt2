@@ -212,8 +212,14 @@ def generate_vllm(
                 formatted.append(item["prompt"])
 
         outputs = llm.generate(formatted, sampling_params)
-        for item, out in zip(chunk, outputs):
+        for item, prompt_str, out in zip(chunk, formatted, outputs):
             text = out.outputs[0].text if out.outputs else ""
+            # Reasoning models (e.g. Nemotron-3-Nano) often end the chat template with "<think>\n",
+            # so the completion only emits "...reasoning...</think>\nanswer". Re-attach "<think>\n".
+            if "</think>" in text and "<think>" not in text:
+                text = "<think>\n" + text.lstrip()
+            elif prompt_str.rstrip().endswith("<think>") and "<think>" not in text:
+                text = "<think>\n" + text.lstrip()
             yield item, text
 
 

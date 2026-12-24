@@ -32,6 +32,7 @@ mkdir -p "$HF_HOME"
 MODEL="${1:-nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16}"
 TOTAL_SAMPLES="${2:-100000}"
 NUM_SHARDS="${3:-${SLURM_ARRAY_TASK_COUNT:-1}}"
+MODE_FILTER="${4:-both}"   # "both", "embodied", or "textbook"
 SHARD_ID="${SLURM_ARRAY_TASK_ID:-0}"
 
 OUT_DIR="/scratch/$USER/my_llm_data/synth"
@@ -43,9 +44,10 @@ conda activate vllm-env 2>/dev/null || source activate vllm-env
 echo "Using python: $(which python)"
 
 SHARD_TAG=$(printf "%02d" "$SHARD_ID")
-echo "Model=$MODEL | Shard=$SHARD_ID/$NUM_SHARDS | TotalSamples=$TOTAL_SAMPLES | HF_HOME=$HF_HOME"
+echo "Model=$MODEL | Mode=$MODE_FILTER | Shard=$SHARD_ID/$NUM_SHARDS | TotalSamples=$TOTAL_SAMPLES | HF_HOME=$HF_HOME"
 
 # 1. Embodied manipulation & failure-recovery <think> traces
+if [[ "$MODE_FILTER" == "both" || "$MODE_FILTER" == "embodied" ]]; then
 python -m curation.synth_robotics \
     --mode embodied \
     --backend vllm \
@@ -54,8 +56,10 @@ python -m curation.synth_robotics \
     --shard_id "$SHARD_ID" \
     --num_shards "$NUM_SHARDS" \
     --out_path "$OUT_DIR/embodied_shard_${SHARD_TAG}.jsonl"
+fi
 
 # 2. Robotics kinematics/dynamics/control textbook explanations & Q&A
+if [[ "$MODE_FILTER" == "both" || "$MODE_FILTER" == "textbook" ]]; then
 python -m curation.synth_robotics \
     --mode textbook \
     --backend vllm \
@@ -64,3 +68,4 @@ python -m curation.synth_robotics \
     --shard_id "$SHARD_ID" \
     --num_shards "$NUM_SHARDS" \
     --out_path "$OUT_DIR/textbook_shard_${SHARD_TAG}.jsonl"
+fi
