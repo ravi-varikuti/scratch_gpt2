@@ -38,13 +38,9 @@ OUT_DIR="/scratch/$USER/my_llm_data/synth"
 mkdir -p "$OUT_DIR"
 
 module load anaconda3 2>/dev/null || true
-source "$(conda info --base)/etc/profile.d/conda.sh"
-# Prefer isolated vllm-env if present so PyTorch/vLLM wheels never conflict with JAX
-if conda env list | grep -qE "^vllm-env[[:space:]]"; then
-    conda activate vllm-env
-else
-    conda activate jax-ai-stack
-fi
+source "$(conda info --base)/etc/profile.d/conda.sh" 2>/dev/null || true
+conda activate vllm-env 2>/dev/null || source activate vllm-env
+echo "Using python: $(which python)"
 
 SHARD_TAG=$(printf "%02d" "$SHARD_ID")
 echo "Model=$MODEL | Shard=$SHARD_ID/$NUM_SHARDS | TotalSamples=$TOTAL_SAMPLES | HF_HOME=$HF_HOME"
