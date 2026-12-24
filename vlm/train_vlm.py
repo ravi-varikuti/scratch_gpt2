@@ -1,0 +1,248 @@
+"""
+Pure-JAX Robotics VLM Trainer (Stage 1 Alignment & Stage 2 Multimodal SFT).
+
+Trains our 322M (or 124M/51M) Mini-Llama + SwiGLU Vision Projector + SigLIP ViT
+directly on robotics vision annotations (`robotics_vlm_dataset.jsonl`).
+
+Usage:
+  # Stage 1 (Projector-only alignment; SigLIP + 322M LLM frozen):
+  python -m vlm.train_vlm \\
+      --config experiments/vlm_stage1_align.yaml \\
+      --data_jsonl /path/to/robotics_vlm_dataset.jsonl \\
+      --llm_ckpt ~/ckpts/flagship_320m_fineweb10b.pkl
+
+  # Stage 2 (Robotics SFT; Projector + 322M LLM unfrozen):
+  python -m vlm.train_vlm \\
+      --config experiments/vlm_stage2_sft.yaml \\
+      --data_jsonl /path/to/robotics_vlm_dataset.jsonl \\
+      --vlm_ckpt checkpoints/vlm_stage1_align/latest.pkl
+"""
+import argparse
+import os
+import pickle
+import time
+import yaml
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import optax
+
+from config import GPTConfig, load_experiment_yaml
+from model import count_params
+from vlm.siglip import SigLIPConfig, load_siglip_from_hf
+from vlm.vlm_data import RoboticsVLMDataset
+from vlm.vlm_model import VLMConfig, build_vlm_optimizer, init_vlm_params, vlm_loss_fn
+
+
+def save_vlm_ckpt(path: str, step: int, params: dict, opt_state, vlm_cfg: VLMConfig):
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as f:
+        pickle.dump(
+            {
+                "step": step,
+                "params": jax.device_get(params),
+                "opt_state": jax.device_get(opt_state),
+                "vlm_cfg": vlm_cfg,
+            },
+            f,
+        )
+    os.replace(tmp, path)
+
+
+def parse_args():
+    p = argparse.ArgumentParser(description="Pure-JAX Robotics VLM Trainer")
+    p.add_argument("--config", type=str, default=None, help="Optional YAML config (LLM + VLM settings)")
+    p.add_argument("--stage", choices=["align", "sft"], default="align")
+    p.add_argument("--data_jsonl", type=str, nargs="+", required=True)
+    p.add_argument("--llm_ckpt", type=str, default=None, help="Pretrained LLM checkpoint (.pkl)")
+    p.add_argument("--vlm_ckpt", type=str, default=None, help="Stage 1 VLM checkpoint (.pkl) for Stage 2 SFT")
+    p.add_argument("--siglip_repo", type=str, default="google/siglip-base-patch16-224")
+    p.add_argument("--random_siglip", action="store_true", help="Random tiny SigLIP for fast smoke tests")
+    p.add_argument("--unfreeze_vision", action="store_true", help="Also fine-tune SigLIP in Stage 2")
+    p.add_argument("--ckpt_dir", type=str, default="checkpoints/vlm_run")
+
+    # Training hyperparams
+    p.add_argument("--batch_size", type=int, default=8)
+    p.add_argument("--grad_accum", type=int, default=4)
+    p.add_argument("--max_text_len", type=int, default=256)
+    p.add_argument("--max_steps", type=int, default=2000)
+    p.add_argument("--warmup_steps", type=int, default=100)
+    p.add_argument("--learning_rate", type=float, default=1e-3)
+    p.add_argument("--llm_lr_mult", type=float, default=0.1)
+    p.add_argument("--vision_lr_mult", type=float, default=0.05)
+    p.add_argument("--log_every", type=int, default=10)
+    p.add_argument("--val_every", type=int, default=100)
+    p.add_argument("--val_batches", type=int, default=4)
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--no_wandb", action="store_true")
+    p.add_argument("--project", type=str, default="jax-robotics-vlm")
+    p.add_argument("--run_name", type=str, default=None)
+
+    # Small model overrides for smoke tests
+    p.add_argument("--dtype", choices=["float32", "float16", "bfloat16"], default=None)
+    p.add_argument("--n_layers", type=int, default=None)
+    p.add_argument("--d_model", type=int, default=None)
+    p.add_argument("--hidden_dim", type=int, default=None)
+    p.add_argument("--num_heads", type=int, default=None)
+    p.add_argument("--num_kv_heads", type=int, default=None)
+    return p.parse_args()
+
+
+def main():
+    args = parse_args()
+    exp = load_experiment_yaml(args.config) if args.config else {}
+    model_kwargs = dict(exp.get("model", {}))
+    for k in ("dtype", "n_layers", "d_model", "hidden_dim", "num_heads", "num_kv_heads"):
+        if getattr(args, k) is not None:
+            model_kwargs[k] = getattr(args, k)
+    llm_cfg = GPTConfig(**model_kwargs)
+
+    # 1. Load or init SigLIP vision encoder
+    if args.random_siglip:
+        vis_cfg = SigLIPConfig(
+            image_size=64, patch_size=16, hidden_size=128, intermediate_size=256,
+            num_heads=4, n_layers=2, dtype=llm_cfg.dtype,
+        )
+        vis_params = None
+    else:
+        print(f"Loading pretrained SigLIP from {args.siglip_repo}...", flush=True)
+        vis_params, vis_cfg = load_siglip_from_hf(args.siglip_repo, dtype=llm_cfg.dtype)
+
+    vlm_cfg = VLMConfig(llm=llm_cfg, vision=vis_cfg)
+
+    # 2. Load pretrained LLM or Stage 1 VLM weights
+    key = jax.random.PRNGKey(args.seed)
+    if args.vlm_ckpt and os.path.exists(os.path.expanduser(args.vlm_ckpt)):
+        ckpt_p = os.path.expanduser(args.vlm_ckpt)
+        with open(ckpt_p, "rb") as f:
+            ck = pickle.load(f)
+        params = jax.tree_util.tree_map(lambda a: jnp.asarray(a, dtype=jnp.float32), ck["params"])
+        print(f"Loaded Stage 1 VLM weights from {ckpt_p}", flush=True)
+    else:
+        llm_params = None
+        if args.llm_ckpt:
+            ckpt_p = os.path.expanduser(os.path.expandvars(args.llm_ckpt))
+            with open(ckpt_p, "rb") as f:
+                ck = pickle.load(f)
+            llm_params = jax.tree_util.tree_map(lambda a: jnp.asarray(a, dtype=jnp.float32), ck["params"])
+            print(f"Loaded pretrained LLM weights from {ckpt_p}", flush=True)
+        params = init_vlm_params(key, vlm_cfg, llm_params=llm_params, vision_params=vis_params)
+
+    n_vis = count_params(params["vision"])
+    n_proj = count_params(params["projector"])
+    n_llm = count_params(params["llm"])
+    print(
+        f"VLM Params | vision: {n_vis:,} | projector: {n_proj:,} | llm: {n_llm:,} | "
+        f"total: {n_vis + n_proj + n_llm:,} | stage={args.stage} | unfreeze_vision={args.unfreeze_vision}",
+        flush=True,
+    )
+
+    # 3. Datasets
+    train_ds = RoboticsVLMDataset(
+        args.data_jsonl, stage=args.stage, image_size=vis_cfg.image_size,
+        max_text_len=args.max_text_len, split="train", seed=args.seed,
+    )
+    val_ds = RoboticsVLMDataset(
+        args.data_jsonl, stage=args.stage, image_size=vis_cfg.image_size,
+        max_text_len=args.max_text_len, split="val", seed=args.seed,
+    )
+    print(f"Dataset pairs | train: {len(train_ds):,} | val: {len(val_ds):,}", flush=True)
+
+    # 4. Stage-aware optimizer & compiled train/eval steps
+    freeze_vision = not (args.stage == "sft" and args.unfreeze_vision)
+    tx, schedule = build_vlm_optimizer(
+        stage=args.stage,
+        learning_rate=args.learning_rate,
+        max_steps=args.max_steps,
+        warmup_steps=args.warmup_steps,
+        unfreeze_vision=args.unfreeze_vision,
+        vision_lr_mult=args.vision_lr_mult,
+        llm_lr_mult=args.llm_lr_mult,
+    )
+    opt_state = tx.init(params)
+
+    @jax.jit
+    def train_step(params, opt_state, step, imgs, in_ids, tgt_ids, masks):
+        # Accumulate grads across `grad_accum` microbatches via lax.scan
+        def micro_fn(carry, batch):
+            im, x, y, m = batch
+            loss, grads = jax.value_and_grad(vlm_loss_fn)(
+                params, im, x, y, m, vlm_cfg, freeze_vision
+            )
+            acc_loss, acc_grads = carry
+            return (acc_loss + loss, jax.tree_util.tree_map(jnp.add, acc_grads, grads)), None
+
+        zero_grads = jax.tree_util.tree_map(jnp.zeros_like, params)
+        (sum_loss, sum_grads), _ = jax.lax.scan(
+            micro_fn, (jnp.array(0.0, dtype=jnp.float32), zero_grads), (imgs, in_ids, tgt_ids, masks)
+        )
+        n_acc = imgs.shape[0]
+        mean_loss = sum_loss / n_acc
+        mean_grads = jax.tree_util.tree_map(lambda g: g / n_acc, sum_grads)
+        grad_norm = optax.global_norm(mean_grads)
+
+        updates, new_opt_state = tx.update(mean_grads, opt_state, params)
+        new_params = optax.apply_updates(params, updates)
+        return new_params, new_opt_state, mean_loss, grad_norm, schedule(step)
+
+    @jax.jit
+    def eval_step(params, im, x, y, m):
+        return vlm_loss_fn(params, im, x, y, m, vlm_cfg, True)
+
+    wandb_run = None
+    if not args.no_wandb:
+        import wandb
+        wandb_run = wandb.init(
+            project=args.project,
+            name=args.run_name or f"vlm_{args.stage}",
+            config=vars(args),
+        )
+
+    # 5. Training loop
+    t0 = time.perf_counter()
+    ckpt_path = os.path.join(args.ckpt_dir, "latest.pkl")
+    for step in range(args.max_steps):
+        # Sample grad_accum microbatches
+        mb_im, mb_x, mb_y, mb_m = zip(*(train_ds.sample_batch(args.batch_size) for _ in range(args.grad_accum)))
+        imgs = jnp.asarray(np.stack(mb_im, axis=0))
+        in_ids = jnp.asarray(np.stack(mb_x, axis=0))
+        tgt_ids = jnp.asarray(np.stack(mb_y, axis=0))
+        masks = jnp.asarray(np.stack(mb_m, axis=0))
+
+        params, opt_state, loss, gnorm, lr = train_step(
+            params, opt_state, jnp.array(step, dtype=jnp.int32), imgs, in_ids, tgt_ids, masks
+        )
+
+        if step % args.log_every == 0 or step == args.max_steps - 1:
+            loss_f, gnorm_f, lr_f = float(loss), float(gnorm), float(lr)
+            dt = time.perf_counter() - t0
+            t0 = time.perf_counter()
+            print(
+                f"step {step:5d} | loss {loss_f:.4f} | gnorm {gnorm_f:.3f} | lr {lr_f:.2e} | {dt:.2f}s",
+                flush=True,
+            )
+            if wandb_run is not None:
+                wandb_run.log({"train/loss": loss_f, "train/grad_norm": gnorm_f, "train/lr": lr_f}, step=step)
+
+        if step % args.val_every == 0 and step > 0:
+            vlosses = []
+            for _ in range(args.val_batches):
+                vim, vx, vy, vm = val_ds.sample_batch(args.batch_size)
+                vlosses.append(float(eval_step(params, jnp.asarray(vim), jnp.asarray(vx), jnp.asarray(vy), jnp.asarray(vm))))
+            vloss = float(np.mean(vlosses))
+            print(f"--- step {step:5d} | val_loss {vloss:.4f} ---", flush=True)
+            if wandb_run is not None:
+                wandb_run.log({"val/loss": vloss}, step=step)
+            save_vlm_ckpt(ckpt_path, step + 1, params, opt_state, vlm_cfg)
+            t0 = time.perf_counter()
+
+    save_vlm_ckpt(ckpt_path, args.max_steps, params, opt_state, vlm_cfg)
+    print(f"Saved final VLM checkpoint -> {ckpt_path}", flush=True)
+    if wandb_run is not None:
+        wandb_run.finish()
+
+
+if __name__ == "__main__":
+    main()

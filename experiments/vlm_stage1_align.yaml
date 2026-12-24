@@ -1,0 +1,11 @@
+# Phase 2, Stage 1: Vision-Language Alignment (Projector-Only on 322M Robotics LLM + SigLIP)
+# Freezes SigLIP-base-patch16-224 + 322M Mini-Llama; trains ONLY the 2-layer SwiGLU projector.
+base: flagship_320m.yaml
+project: jax-robotics-vlm
+group: vlm_320m
+run_name: vlm_320m_stage1_align
+
+model:
+  use_remat: true
+  use_flash_attn: true
+  dtype: bfloat16

@@ -1,0 +1,11 @@
+# Phase 2, Stage 2: Robotics Multimodal SFT (Projector + 322M LLM; SigLIP frozen by default)
+# Trains on 2D affordance pointing, verified 3D depth/spatial QA, and <think> subtask planning.
+base: flagship_320m.yaml
+project: jax-robotics-vlm
+group: vlm_320m
+run_name: vlm_320m_stage2_sft
+
+model:
+  use_remat: true
+  use_flash_attn: true
+  dtype: bfloat16
