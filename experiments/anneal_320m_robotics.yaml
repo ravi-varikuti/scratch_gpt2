@@ -14,8 +14,8 @@ train:
   micro_batch_size: 16
   grad_accum_steps: 8       # 16 * 8 * 1024 = 131,072 tokens/step
   max_steps: 7630           # 7,630 * 131,072 = 1.00B annealing tokens
-  warmup_steps: 200
-  learning_rate: 1.5e-3     # Lower peak muP base LR for mid-training stability
+  warmup_steps: 250
+  learning_rate: 1.0e-3     # 25% of original 4e-3 peak for smooth CPT on cosine checkpoint
   lr_schedule: wsd
   wsd_decay_frac: 0.3       # Last 30% linearly decays to 0 (classic WSD cooldown)
   log_every: 20
