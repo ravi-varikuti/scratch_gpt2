@@ -23,19 +23,42 @@ def verify(result, expected):
         raise RuntimeError(f"Per-rank maximum absolute errors: {errors}")
 
 
-def check_matmul(mesh, rank, world):
+def measure(run, name, world, repeats):
+    """Exclude compilation and warmup, then time the slowest rank per iteration."""
+    for _ in range(4):
+        jax.block_until_ready(run())
+    hosts.sync_global_devices(name)
+    durations = []
+    for _ in range(repeats):
+        start = time.perf_counter()
+        jax.block_until_ready(run())
+        durations.append(time.perf_counter() - start)
+    times = np.asarray(hosts.process_allgather(np.array(durations, np.float32))).reshape(world, repeats)
+    return times.max(axis=0)
+
+
+def check_matmul(mesh, rank, world, side=64, inner=None, repeats=0):
     # Column shards of X and matching row shards of W implement Y = sum_i X_i @ W_i.
+    inner = inner or 32 * world
+    if inner % world:
+        raise ValueError("Inner dimension must divide evenly across ranks")
+    width = inner // world
+
     def partial(x, w):
         return jax.lax.psum(x @ w, "rank")
 
     fn = jax.jit(jax.shard_map(partial, mesh=mesh, in_specs=(P(None, "rank"), P("rank", None)),
                                out_specs=P()))
-    x = distributed_array(mesh, P(None, "rank"), np.full((64, 32), rank + 1, np.float32))
-    w = distributed_array(mesh, P("rank", None), np.full((32, 64), rank + 2, np.float32))
-    expected = 32 * sum((i + 1) * (i + 2) for i in range(world))
-    verify(fn(x, w), np.full((64, 64), expected, np.float32))
+    x = distributed_array(mesh, P(None, "rank"), np.full((side, width), rank + 1, np.float32))
+    w = distributed_array(mesh, P("rank", None), np.full((width, side), rank + 2, np.float32))
+    expected = width * sum((i + 1) * (i + 2) for i in range(world))
+    verify(fn(x, w), np.full((side, side), expected, np.float32))
     if rank == 0:
         print(f"PASS sharded matmul {x.shape} @ {w.shape}, summed output = {expected}")
+    if repeats:
+        times = measure(lambda: fn(x, w), "matmul", world, repeats)
+        return dict(side=side, inner=inner, median_ms=float(np.median(times)*1000),
+                    p95_ms=float(np.percentile(times, 95)*1000))
 
 
 def benchmark(mesh, rank, world, operation, size, repeats):
@@ -66,20 +89,13 @@ def benchmark(mesh, rank, world, operation, size, repeats):
         if operation == "reduce-scatter":
             expected = expected.reshape(world, chunk)[rank:rank+1]
     verify(fn(x), expected)
-    for _ in range(4):
-        fn(x).block_until_ready()
-    hosts.sync_global_devices(f"{operation}-{size}")
-    durations = []
-    for _ in range(repeats):
-        start = time.perf_counter()
-        fn(x).block_until_ready()
-        durations.append(time.perf_counter() - start)
-    # Measure the slowest participant per iteration. Statistics collection is untimed.
-    times = np.asarray(hosts.process_allgather(np.array(durations, np.float32))).reshape(world, repeats)
+    times = measure(lambda: fn(x), f"{operation}-{size}", world, repeats)
+    median, p95 = np.percentile(times, [50, 95])
     if rank == 0:
-        median, p95 = np.percentile(times.max(axis=0), [50, 95])
         print(f"PASS {operation:15} {size/1024:8.0f} KiB  {median*1e3:9.3f} ms  "
               f"{p95*1e3:9.3f} ms  {size/median/1e9:8.2f} GB/s")
+    return dict(operation=operation, bytes=size, median_ms=float(median*1000),
+                p95_ms=float(p95*1000), logical_GB_s=float(size/median/1e9))
 
 
 def main():
