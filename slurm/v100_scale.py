@@ -17,9 +17,9 @@ from slurm.probe_collectives import benchmark, check_matmul, distributed_array
 
 
 def token_cycle(rank, local_sequences, seq_len, vocab_size, replay_v100=False):
-    """Reproduce the 32 two-V100 hosts' RNG streams on one 8-H100 host."""
-    streams = 32 if replay_v100 else 1
-    if local_sequences % streams:
+    """Replay eight sequences per V100 host, or just the first H100 shard."""
+    streams = local_sequences // 8 if replay_v100 else 1
+    if replay_v100 and local_sequences not in (32, 256):
         raise ValueError("Uneven RNG stream partition")
     rngs = [np.random.default_rng(42 + rank + i) for i in range(streams)]
     for _ in range(4):
