@@ -288,8 +288,12 @@ def make_grpo_update_fn(tx, vlm_cfg: VLMConfig, clip_eps: float, beta_kl: float,
 
         (loss, mean_kl), grads = jax.value_and_grad(loss_fn, has_aux=True)(params)
         grad_norm = optax.global_norm(grads)
-        updates, new_opt_state = tx.update(grads, opt_state, params)
-        new_params = optax.apply_updates(params, updates)
+        # Skip update safely if grad_norm or loss is non-finite (prevents NaN corruption)
+        is_finite = jnp.isfinite(loss) & jnp.isfinite(grad_norm)
+        updates, cand_opt_state = tx.update(grads, opt_state, params)
+        cand_params = optax.apply_updates(params, updates)
+        new_params = jax.tree_util.tree_map(lambda n, o: jnp.where(is_finite, n, o), cand_params, params)
+        new_opt_state = jax.tree_util.tree_map(lambda n, o: jnp.where(is_finite, n, o), cand_opt_state, opt_state)
         return new_params, new_opt_state, loss, mean_kl, grad_norm
 
     return compute_ref_and_old_lp, grpo_step
@@ -311,6 +315,7 @@ class GRPOPromptLoader:
 
         allowed = set(sources)
         self.records = []
+        self.by_source: dict[str, list[dict]] = defaultdict(list)
         with (self.sft_dir / "train.jsonl").open(encoding="utf-8") as f:
             for line in f:
                 if not line.strip():
@@ -318,14 +323,22 @@ class GRPOPromptLoader:
                 r = json.loads(line)
                 if r.get("source") in allowed:
                     self.records.append(r)
+                    self.by_source[r["source"]].append(r)
         if not self.records:
             raise ValueError(f"No GRPO records found for sources={sources} in {sft_dir}")
+        self.active_sources = sorted(self.by_source.keys())
 
     def sample_prompts(self, batch_size: int):
-        idxs = self.rng.integers(0, len(self.records), size=(batch_size,))
+        # Stratified round-robin sampling across active sources so every step has a balanced
+        # task mix (eliminates noisy task-mix spikes in rl/mean_reward!).
+        chosen = []
+        for i in range(batch_size):
+            src = self.active_sources[i % len(self.active_sources)]
+            pool = self.by_source[src]
+            chosen.append(pool[int(self.rng.integers(0, len(pool)))])
+
         imgs, p_ids_list, p_lens, meta = [], [], [], []
-        for idx in idxs:
-            r = self.records[int(idx)]
+        for r in chosen:
             if r.get("archive") and r.get("image"):
                 z = self.archives.setdefault(r["archive"], ZipFile(self.sft_dir / r["archive"], "r"))
                 img = load_image_for_siglip(BytesIO(z.read(r["image"])), self.image_size)
@@ -439,6 +452,7 @@ def main():
     rng_key = jax.random.PRNGKey(args.seed)
     ckpt_path = os.path.join(args.ckpt_dir, "latest.pkl")
     t0 = time.perf_counter()
+    reward_ema = None
 
     for step in range(args.max_steps):
         imgs_b, p_ids_b, p_lens_b, meta = loader.sample_prompts(args.batch_size)
@@ -481,13 +495,15 @@ def main():
             params, opt_state, imgs_bg, in_j, tgt_j, mask_j, old_lp, ref_lp, adv_j
         )
 
+        mean_r = float(rewards.mean())
+        reward_ema = mean_r if reward_ema is None else (0.9 * reward_ema + 0.1 * mean_r)
+
         if step == 0 or (step + 1) % args.log_every == 0 or step + 1 == args.max_steps:
             dt = time.perf_counter() - t0
             t0 = time.perf_counter()
-            mean_r = float(rewards.mean())
             mean_len = float(comp_mask_np.sum(axis=1).mean())
             print(
-                f"step {step + 1:5d} | reward {mean_r:.3f} (nz={nonzero_frac:.0%}) | "
+                f"step {step + 1:5d} | reward {mean_r:.3f} (ema={reward_ema:.3f}, nz={nonzero_frac:.0%}) | "
                 f"kl {float(mean_kl):.4f} | loss {float(loss):.4f} | gnorm {float(gnorm):.3f} | "
                 f"len {mean_len:.1f} | {dt:.1f}s",
                 flush=True,
@@ -495,6 +511,7 @@ def main():
             if wandb_run is not None:
                 log_d = {
                     "rl/mean_reward": mean_r,
+                    "rl/reward_ema": reward_ema,
                     "rl/nonzero_std_frac": nonzero_frac,
                     "rl/kl": float(mean_kl),
                     "rl/loss": float(loss),

@@ -36,16 +36,16 @@ python -m vlm.grpo \
     --vlm_ckpt "$SFT_CKPT" \
     --sft_dir "$SFT_DIR" \
     --ckpt_dir "$CKPT_DIR" \
-    --batch_size 8 \
+    --batch_size 10 \
     --group_size 8 \
     --max_prompt_len 160 \
     --max_new_tokens 64 \
     --temperature 0.8 \
-    --beta_kl 0.02 \
-    --learning_rate 5e-6 \
+    --beta_kl 0.06 \
+    --learning_rate 2e-6 \
     --llm_lr_mult 0.5 \
     --max_steps 1000 \
-    --warmup_steps 30 \
+    --warmup_steps 50 \
     --log_every 10 \
-    --save_every 200 \
+    --save_every 100 \
     --run_name "$RUN_NAME"
