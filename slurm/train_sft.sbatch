@@ -1,27 +1,27 @@
 #!/bin/bash
 #SBATCH --job-name=vlm_sft
 #SBATCH --partition=work1
-#SBATCH --nodes=1
-#SBATCH --ntasks=1
-#SBATCH --cpus-per-task=16
-#SBATCH --gres=gpu:h100:2
-#SBATCH --mem=96G
+#SBATCH --ntasks=2
+#SBATCH --gpus-per-task=h100:1
+#SBATCH --cpus-per-task=8
+#SBATCH --mem-per-cpu=6G
 #SBATCH --time=06:00:00
 #SBATCH --output=logs/%x_%j.out
 
-# Multi-GPU & Multi-Node Stage-2 Robotics Multimodal SFT (JAX SPMD).
-# Works on 1 node (NVLink) OR across multiple nodes (InfiniBand via `srun`).
+# Flexible Multi-GPU Stage-2 Robotics Multimodal SFT (JAX SPMD via `srun`).
+# Uses `--ntasks` + `--gpus-per-task` with NO fixed `--nodes`, so Slurm automatically
+# packs tasks onto 1 node OR spreads across multiple nodes — whichever starts fastest!
+#
 # Usage:
-#   # 2x H100 on 1 node (default, ~1.5-2 hrs for 1 full 540k epoch, B=32):
-#   sbatch slurm/train_sft.sbatch ~/ckpts/vlm_stage1_best.pkl --run_name sft_320m_2xh100
+#   # 2x H100 (1 or 2 nodes, whichever is free first, B=32):
+#   sbatch slurm/train_sft.sbatch ~/ckpts/vlm_stage1_best.pkl --run_name sft_320m_2xh100_frozen
 #
-#   # 2x H100 across ANY 2 nodes (1 GPU per node via InfiniBand):
-#   sbatch --nodes=2 --ntasks=2 --ntasks-per-node=1 --gres=gpu:h100:1 \
-#       slurm/train_sft.sbatch ~/ckpts/vlm_stage1_best.pkl --run_name sft_320m_2n_h100
+#   # 4x H100 (1 to 4 nodes, whichever is free first, B=64):
+#   sbatch --ntasks=4 slurm/train_sft.sbatch ~/ckpts/vlm_stage1_best.pkl --batch_size 64 --run_name sft_320m_4xh100_frozen
 #
-#   # 4x A100 80GB across ANY 4 nodes (1 GPU per node via InfiniBand):
-#   sbatch --nodes=4 --ntasks=4 --ntasks-per-node=1 --gres=gpu:a100:1 --constraint=gpu_type_a100_80gb \
-#       slurm/train_sft.sbatch ~/ckpts/vlm_stage1_best.pkl --batch_size 64 --run_name sft_320m_4n_a100
+#   # 4x A100 80GB (1 to 4 nodes, whichever is free first, B=64):
+#   sbatch --ntasks=4 --gpus-per-task=a100:1 --constraint=gpu_type_a100_80gb \
+#       slurm/train_sft.sbatch ~/ckpts/vlm_stage1_best.pkl --batch_size 64 --run_name sft_320m_4xa100_frozen
 
 set -eo pipefail
 mkdir -p logs
@@ -51,7 +51,7 @@ srun python -m vlm.train_vlm \
     --one_epoch \
     --learning_rate 3e-4 \
     --llm_lr_mult 0.25 \
-    --loader_workers 8 \
+    --loader_workers 6 \
     --prefetch 2 \
     --log_every 20 \
     --val_every 500 \
