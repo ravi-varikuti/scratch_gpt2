@@ -60,6 +60,7 @@ def parse_args():
     data = p.add_mutually_exclusive_group(required=True)
     data.add_argument("--data_jsonl", nargs="+")
     data.add_argument("--llava_dir", help="Directory with images.zip and LLaVA-558K JSON")
+    data.add_argument("--sft_dir", help="Prepared multi-ZIP SFT directory from vlm.prepare_sft")
     p.add_argument("--llava_limit", type=int, help="Seeded subset before splitting")
     p.add_argument("--llm_ckpt", type=str, default=None, help="Pretrained LLM checkpoint (.pkl)")
     p.add_argument("--vlm_ckpt", type=str, default=None, help="Stage 1 VLM checkpoint (.pkl) for Stage 2 SFT")
@@ -112,9 +113,9 @@ def parse_args():
 def main():
     args = parse_args()
     if args.one_epoch:
-        if (not args.llava_dir or args.llava_limit is not None or args.grad_accum != 1
-                or args.benchmark_json or args.fixed_step_sweep):
-            raise ValueError("--one_epoch requires full LLaVA, grad_accum=1 and no benchmark flags")
+        if ((not args.llava_dir and not args.sft_dir) or args.llava_limit is not None
+                or args.grad_accum != 1 or args.benchmark_json or args.fixed_step_sweep):
+            raise ValueError("--one_epoch requires --llava_dir or --sft_dir, grad_accum=1 and no benchmark flags")
         args.fixed_eval = True
     if args.benchmark_json and not 1 <= args.benchmark_skip < args.max_steps:
         raise ValueError("Benchmark requires at least one warmup and one measured step")
@@ -173,9 +174,18 @@ def main():
 
     # 3. Datasets
     ds_args = dict(image_size=vis_cfg.image_size, max_text_len=args.max_text_len, seed=args.seed)
+    source_val_map = {}
     if args.llava_dir:
         from vlm.llava_data import LLaVAAlignment
         train_ds, val_ds = LLaVAAlignment.splits(args.llava_dir, limit=args.llava_limit, **ds_args)
+    elif args.sft_dir:
+        from vlm.sft_data import PreparedSFTDataset
+        train_ds, val_ds = PreparedSFTDataset.splits(args.sft_dir, **ds_args)
+        source_val_map = val_ds.source_val_batches(
+            args.batch_size if args.val_batch_size is None else args.val_batch_size,
+            max_batches_per_source=max(1, args.val_batches),
+        )
+        print(f"Per-source SFT validation enabled: {sorted(source_val_map.keys())}", flush=True)
     else:
         train_ds, val_ds = (RoboticsVLMDataset(args.data_jsonl, stage=args.stage, split=split, **ds_args)
                             for split in ("train", "val"))
@@ -326,6 +336,19 @@ def main():
                 print(f"--- update {step + 1:5d} | val_loss {vloss:.4f} ---", flush=True)
                 if wandb_run is not None:
                     metrics["val/loss"] = vloss
+                if source_val_map:
+                    src_scores = {}
+                    for src_name, s_batches in source_val_map.items():
+                        sl, sw = [], []
+                        for vim, vx, vy, vm in s_batches:
+                            sl.append(float(eval_step(params, *map(jnp.asarray, (vim, vx, vy, vm)))))
+                            sw.append(float(vm.sum()) or 1.0)
+                        src_scores[src_name] = float(np.average(sl, weights=sw))
+                    src_str = " | ".join(f"{k} {v:.3f}" for k, v in src_scores.items())
+                    print(f"    per-source: {src_str}", flush=True)
+                    if wandb_run is not None:
+                        for k, v in src_scores.items():
+                            metrics[f"val/{k}"] = v
                 last_val = vloss
                 if args.one_epoch and vloss < best_val:
                     best_val = vloss
