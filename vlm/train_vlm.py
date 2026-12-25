@@ -86,6 +86,7 @@ def parse_args():
                    help="Use update-indexed LR, chart by updates and check the image budget")
     p.add_argument("--fixed_eval", action="store_true",
                    help="Reuse validation batches, evaluate after N updates and at the final update")
+    p.add_argument("--val_batch_size", type=int, help="Validation batch size (defaults to training batch size)")
     p.add_argument("--val_batches", type=int, default=4)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--no_wandb", action="store_true")
@@ -179,13 +180,16 @@ def main():
             raise ValueError("Fixed-step sweep needs LLaVA, fixed evaluation and valid warmup")
         if args.max_steps * effective > len(train_ds):
             raise ValueError("Not enough distinct training records for the requested update budget")
+    val_batch_size = args.batch_size if args.val_batch_size is None else args.val_batch_size
+    if val_batch_size < 1:
+        raise ValueError("Validation batch size must be positive")
     fixed_batches = None
     if args.fixed_eval:
-        if args.val_batches * args.batch_size > len(val_ds):
+        if args.val_batches * val_batch_size > len(val_ds):
             raise ValueError("Fixed validation exceeds the held-out split")
-        fixed_batches = [val_ds.sample_batch(args.batch_size) for _ in range(args.val_batches)]
+        fixed_batches = [val_ds.sample_batch(val_batch_size) for _ in range(args.val_batches)]
         # Keep the same training examples across trials despite the extra evaluation work.
-        print(f"Fixed evaluation: {args.val_batches * args.batch_size} examples", flush=True)
+        print(f"Fixed evaluation: {args.val_batches * val_batch_size} examples", flush=True)
 
     # 4. Stage-aware optimizer & compiled train/eval steps
     freeze_vision = not (args.stage == "sft" and args.unfreeze_vision)
@@ -293,7 +297,7 @@ def main():
             if args.fixed_eval:
                 evaluate = (step + 1) % args.val_every == 0 or step + 1 == args.max_steps
             if evaluate:
-                batches = fixed_batches or (val_ds.sample_batch(args.batch_size) for _ in range(args.val_batches))
+                batches = fixed_batches or (val_ds.sample_batch(val_batch_size) for _ in range(args.val_batches))
                 vlosses, weights = [], []
                 for vim, vx, vy, vm in batches:
                     vlosses.append(float(eval_step(params, *map(jnp.asarray, (vim, vx, vy, vm)))))

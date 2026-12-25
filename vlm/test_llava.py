@@ -61,7 +61,9 @@ class TestAlignment(unittest.TestCase):
             subprocess.run(cmd, check=True)
             self.assertTrue((root / "latest.pkl").is_file())
             report = root / "metrics.json"
-            subprocess.run(cmd + ["--fixed_step_sweep", "--fixed_eval", "--llava_limit", "20", "--loader_workers", "2", "--prefetch", "2",
+            subprocess.run(cmd + ["--fixed_step_sweep", "--fixed_eval", "--llava_limit", "20",
+                                  "--batch_size", "4", "--grad_accum", "1", "--val_batch_size", "2",
+                                  "--loader_workers", "2", "--prefetch", "2",
                                   "--benchmark_json", str(report), "--benchmark_skip", "1",
                                   "--ckpt_dir", str(root / "bench")], check=True)
             metrics = json.loads(report.read_text())
