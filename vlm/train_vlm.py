@@ -26,6 +26,7 @@ import yaml
 
 import jax
 import jax.numpy as jnp
+from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 import numpy as np
 import optax
 
@@ -145,7 +146,18 @@ def main():
         raise ValueError("Image and text exceed the configured context length")
     vlm_cfg = VLMConfig(llm=llm_cfg, vision=vis_cfg)
 
-    # 2. Load pretrained LLM or Stage 1 VLM weights
+    # 2. Load pretrained LLM or Stage 1 VLM weights (replicated across all visible GPUs via SPMD)
+    num_devices = jax.device_count()
+    assert args.batch_size % num_devices == 0, (
+        f"--batch_size ({args.batch_size}) must be divisible by visible GPUs ({num_devices})"
+    )
+    mesh = Mesh(np.array(jax.devices()), axis_names=("data",))
+    replicated = NamedSharding(mesh, P())
+    img_batch_sharding = NamedSharding(mesh, P(None, "data", None, None, None))
+    tok_batch_sharding = NamedSharding(mesh, P(None, "data", None))
+    eval_img_sharding = NamedSharding(mesh, P("data", None, None, None))
+    eval_tok_sharding = NamedSharding(mesh, P("data", None))
+
     key = jax.random.PRNGKey(args.seed)
     if args.vlm_ckpt and os.path.exists(os.path.expanduser(args.vlm_ckpt)):
         ckpt_p = os.path.expanduser(args.vlm_ckpt)
@@ -162,12 +174,13 @@ def main():
             llm_params = jax.tree_util.tree_map(lambda a: jnp.asarray(a, dtype=jnp.float32), ck["params"])
             print(f"Loaded pretrained LLM weights from {ckpt_p}", flush=True)
         params = init_vlm_params(key, vlm_cfg, llm_params=llm_params, vision_params=vis_params)
+    params = jax.device_put(params, replicated)
 
     n_vis = count_params(params["vision"])
     n_proj = count_params(params["projector"])
     n_llm = count_params(params["llm"])
     print(
-        f"VLM Params | vision: {n_vis:,} | projector: {n_proj:,} | llm: {n_llm:,} | "
+        f"Devices: {num_devices} | VLM Params | vision: {n_vis:,} | projector: {n_proj:,} | llm: {n_llm:,} | "
         f"total: {n_vis + n_proj + n_llm:,} | stage={args.stage} | unfreeze_vision={args.unfreeze_vision}",
         flush=True,
     )
@@ -225,10 +238,9 @@ def main():
         llm_lr_mult=args.llm_lr_mult,
         update_schedule=args.fixed_step_sweep or args.one_epoch,
     )
-    opt_state = tx.init(params)
+    opt_state = jax.device_put(tx.init(params), replicated)
 
-    @jax.jit
-    def train_step(params, opt_state, step, imgs, in_ids, tgt_ids, masks):
+    def _train_step(params, opt_state, step, imgs, in_ids, tgt_ids, masks):
         # Accumulate grads across `grad_accum` microbatches via lax.scan
         def micro_fn(carry, batch):
             im, x, y, m = batch
@@ -251,9 +263,20 @@ def main():
         new_params = optax.apply_updates(params, updates)
         return new_params, new_opt_state, mean_loss, grad_norm, schedule(step)
 
-    @jax.jit
-    def eval_step(params, im, x, y, m):
-        return vlm_loss_fn(params, im, x, y, m, vlm_cfg, True)
+    train_step = jax.jit(
+        _train_step,
+        in_shardings=(
+            replicated, replicated, replicated,
+            img_batch_sharding, tok_batch_sharding, tok_batch_sharding, tok_batch_sharding,
+        ),
+        out_shardings=(replicated, replicated, replicated, replicated, replicated),
+    )
+
+    eval_step = jax.jit(
+        lambda params, im, x, y, m: vlm_loss_fn(params, im, x, y, m, vlm_cfg, True),
+        in_shardings=(replicated, eval_img_sharding, eval_tok_sharding, eval_tok_sharding, eval_tok_sharding),
+        out_shardings=replicated,
+    )
 
     wandb_run = None
     if not args.no_wandb:
@@ -288,12 +311,17 @@ def main():
                 images_seen = min(images_seen, len(train_ds))
             if args.benchmark_json:
                 start = time.perf_counter()
-            imgs, in_ids, tgt_ids, masks = map(jnp.asarray, next_batch())
+            imgs_np, in_np, tgt_np, mask_np = next_batch()
+            imgs = jax.device_put(imgs_np, img_batch_sharding)
+            in_ids = jax.device_put(in_np, tok_batch_sharding)
+            tgt_ids = jax.device_put(tgt_np, tok_batch_sharding)
+            masks = jax.device_put(mask_np, tok_batch_sharding)
 
             if args.benchmark_json:
                 loaded = time.perf_counter()
+            step_arr = jax.device_put(jnp.array(step, dtype=jnp.int32), replicated)
             params, opt_state, loss, gnorm, lr = train_step(
-                params, opt_state, jnp.array(step, dtype=jnp.int32), imgs, in_ids, tgt_ids, masks
+                params, opt_state, step_arr, imgs, in_ids, tgt_ids, masks
             )
 
             if args.benchmark_json:
@@ -326,7 +354,13 @@ def main():
                 batches = fixed_batches or (val_ds.sample_batch(val_batch_size) for _ in range(args.val_batches))
                 vlosses, weights = [], []
                 for vim, vx, vy, vm in batches:
-                    vlosses.append(float(eval_step(params, *map(jnp.asarray, (vim, vx, vy, vm)))))
+                    vlosses.append(float(eval_step(
+                        params,
+                        jax.device_put(vim, eval_img_sharding),
+                        jax.device_put(vx, eval_tok_sharding),
+                        jax.device_put(vy, eval_tok_sharding),
+                        jax.device_put(vm, eval_tok_sharding),
+                    )))
                     weights.append(float(vm.sum()) if args.fixed_eval else 1.0)
                 vloss = float(np.average(vlosses, weights=weights))
                 curve.append(dict(updates=step + 1, images=images_seen,
@@ -341,7 +375,13 @@ def main():
                     for src_name, s_batches in source_val_map.items():
                         sl, sw = [], []
                         for vim, vx, vy, vm in s_batches:
-                            sl.append(float(eval_step(params, *map(jnp.asarray, (vim, vx, vy, vm)))))
+                            sl.append(float(eval_step(
+                                params,
+                                jax.device_put(vim, eval_img_sharding),
+                                jax.device_put(vx, eval_tok_sharding),
+                                jax.device_put(vy, eval_tok_sharding),
+                                jax.device_put(vm, eval_tok_sharding),
+                            )))
                             sw.append(float(vm.sum()) or 1.0)
                         src_scores[src_name] = float(np.average(sl, weights=sw))
                     src_str = " | ".join(f"{k} {v:.3f}" for k, v in src_scores.items())

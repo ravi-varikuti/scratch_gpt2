@@ -3,19 +3,21 @@
 #SBATCH --partition=work1
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
-#SBATCH --cpus-per-task=8
-#SBATCH --gres=gpu:a100:1
-#SBATCH --constraint=gpu_type_a100_80gb
-#SBATCH --mem=64G
-#SBATCH --time=12:00:00
+#SBATCH --cpus-per-task=16
+#SBATCH --gres=gpu:h100:2
+#SBATCH --mem=96G
+#SBATCH --time=06:00:00
 #SBATCH --output=logs/%x_%j.out
 
-# Stage-2 Robotics Multimodal SFT on prepared 540k multi-ZIP dataset.
+# Multi-GPU Stage-2 Robotics Multimodal SFT (SPMD Data Parallel across 2x or 4x H100 / A100).
 # Usage:
-#   # SFT-A (Frozen SigLIP baseline):
-#   sbatch slurm/train_sft.sbatch /path/to/stage1/best.pkl
+#   # 2x H100 (default, ~1.5-2 hrs for 1 full epoch of 540k pairs, B=32 = 16/GPU):
+#   sbatch slurm/train_sft.sbatch /path/to/stage1/best.pkl --run_name sft_320m_frozen_vis
 #
-#   # SFT-B (Unfrozen SigLIP ablation - tests robotics visual feature tuning):
+#   # 4x H100 (< 1 hr for 1 full epoch, B=64 = 16/GPU):
+#   sbatch --gres=gpu:h100:4 slurm/train_sft.sbatch /path/to/stage1/best.pkl --batch_size 64 --run_name sft_320m_4xh100
+#
+#   # Unfrozen SigLIP ablation:
 #   sbatch slurm/train_sft.sbatch /path/to/stage1/best.pkl --unfreeze_vision --vision_lr_mult 0.05 --run_name sft_320m_unfreeze_vis
 
 set -eo pipefail
@@ -46,7 +48,7 @@ python -m vlm.train_vlm \
     --one_epoch \
     --learning_rate 3e-4 \
     --llm_lr_mult 0.25 \
-    --loader_workers 6 \
+    --loader_workers 8 \
     --prefetch 2 \
     --log_every 20 \
     --val_every 500 \
