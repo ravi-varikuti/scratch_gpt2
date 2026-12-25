@@ -364,10 +364,67 @@ def evaluate_sft_val(
     return metrics
 
 
+def rescore_predictions(pred_jsonl: Path) -> dict:
+    """Re-score an already-saved `predictions.jsonl` on CPU in <1s (zero GPU needed)."""
+    by = defaultdict(list)
+    with pred_jsonl.open(encoding="utf-8") as f:
+        for line in f:
+            if line.strip():
+                r = json.loads(line)
+                by[r["source"]].append(r)
+
+    metrics = {}
+    for src in sorted(by):
+        rows = by[src]
+        m = {"n": len(rows)}
+        if src in ("object_ref", "region_ref"):
+            ds = [
+                min_point_dist(parse_points_1000(r["pred"]), parse_points_1000(r["gt"]))
+                for r in rows
+                if parse_points_1000(r["pred"]) and parse_points_1000(r["gt"])
+            ]
+            m["fmt_pct"] = round(100.0 * len(ds) / max(1, len(rows)), 1)
+            if ds:
+                m["mean_l2_1000"] = round(float(np.mean(ds)), 1)
+                m["hit_100_pct"] = round(100.0 * float(np.mean([d <= 100.0 for d in ds])), 1)
+        elif src == "affordance":
+            ious = [
+                box_iou(parse_box_1000(r["pred"]), parse_box_1000(r["gt"]))
+                for r in rows
+                if parse_box_1000(r["pred"]) is not None and parse_box_1000(r["gt"]) is not None
+            ]
+            m["fmt_pct"] = round(100.0 * len(ious) / max(1, len(rows)), 1)
+            if ious:
+                m["mean_iou"] = round(float(np.mean(ious)), 3)
+                m["iou_50_pct"] = round(100.0 * float(np.mean([v >= 0.5 for v in ious])), 1)
+        elif src == "trajectory":
+            pairs = [
+                path_ade_epe(parse_points_1000(r["pred"]), parse_points_1000(r["gt"]))
+                for r in rows
+                if len(parse_points_1000(r["pred"])) >= 2 and len(parse_points_1000(r["gt"])) >= 2
+            ]
+            m["fmt_pct"] = round(100.0 * len(pairs) / max(1, len(rows)), 1)
+            if pairs:
+                m["ade_1000"] = round(float(np.mean([a for a, _ in pairs])), 1)
+                m["epe_1000"] = round(float(np.mean([e for _, e in pairs])), 1)
+        elif src == "refspatial":
+            acc = [
+                1.0 if (parse_choice_letter(r["pred"]) and parse_choice_letter(r["pred"]) == parse_choice_letter(r["gt"])) else 0.0
+                for r in rows
+            ]
+            m["acc_pct"] = round(100.0 * float(np.mean(acc)), 1)
+        elif src == "embodied_think":
+            m["think_open_pct"] = round(100.0 * float(np.mean(["<think>" in r["pred"] for r in rows])), 1)
+        metrics[src] = m
+        print(f"  [{src:15s}] {m}")
+    return metrics
+
+
 def main():
     p = argparse.ArgumentParser(description="Pure-JAX Robotics VLM Inference & Quantitative Evaluator")
-    p.add_argument("--mode", choices=["infer", "eval"], default="infer")
-    p.add_argument("--vlm_ckpt", type=str, required=True, help="Trained VLM checkpoint (.pkl)")
+    p.add_argument("--mode", choices=["infer", "eval", "rescore"], default="infer")
+    p.add_argument("--vlm_ckpt", type=str, default=None, help="Trained VLM checkpoint (.pkl)")
+    p.add_argument("--rescore_jsonl", type=Path, default=None, help="predictions.jsonl for --mode rescore")
     p.add_argument("--image", type=str, default=None, help="Image path for --mode infer")
     p.add_argument("--prompt", type=str, default="Describe this robotics workspace and all visible objects.")
     p.add_argument("--save_overlay", type=str, default=None)
@@ -379,6 +436,15 @@ def main():
     p.add_argument("--temperature", type=float, default=0.0)
     args = p.parse_args()
 
+    if args.mode == "rescore":
+        if not args.rescore_jsonl:
+            raise ValueError("--mode rescore requires --rescore_jsonl")
+        print(f"=== Rescoring {args.rescore_jsonl} ===")
+        rescore_predictions(args.rescore_jsonl)
+        return
+
+    if not args.vlm_ckpt:
+        raise ValueError("--vlm_ckpt is required for infer/eval")
     ckpt_p = os.path.expanduser(os.path.expandvars(args.vlm_ckpt))
     with open(ckpt_p, "rb") as f:
         ck = pickle.load(f)
