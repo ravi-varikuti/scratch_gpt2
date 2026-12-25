@@ -16,7 +16,18 @@ from optim import build_optimizer, init_loss_scaler, make_train_step
 from slurm.probe_collectives import benchmark, check_matmul, distributed_array
 
 
-def training(mesh, rank, world, smoke):
+def token_cycle(rank, local_sequences, seq_len, vocab_size, replay_v100=False):
+    """Reproduce the 32 two-V100 hosts' RNG streams on one 8-H100 host."""
+    streams = 32 if replay_v100 else 1
+    if local_sequences % streams:
+        raise ValueError("Uneven RNG stream partition")
+    rngs = [np.random.default_rng(42 + rank + i) for i in range(streams)]
+    for _ in range(4):
+        yield np.concatenate([rng.integers(0, vocab_size, (1, local_sequences // streams, seq_len + 1),
+                                           dtype=np.int32) for rng in rngs], axis=1)
+
+
+def training(mesh, rank, world, smoke, *, replay_v100=False, optimized=False):
     # Use the project trainer's actual SPMD gradient reduction, loss scaling and AdamW.
     if smoke:
         cfg = GPTConfig(vocab_size=256, n_layers=1, d_model=32, hidden_dim=64,
@@ -24,9 +35,10 @@ def training(mesh, rank, world, smoke):
         local_batch, warm, steps = 1, 2, 3
     else:
         model = load_experiment_yaml("experiments/curation_124m_base.yaml")["model"]
-        model.update(dtype="float16", use_flash_attn=False, use_remat=True, seq_len=512)
+        model.update(dtype="bfloat16" if optimized else "float16", use_flash_attn=optimized,
+                     use_remat=not optimized, seq_len=512)
         cfg = GPTConfig(**model)
-        local_batch, warm, steps = 4, 5, 30
+        local_batch, warm, steps = (32 if replay_v100 else 4), 5, 30
     tc = TrainConfig(micro_batch_size=local_batch * world, grad_accum_steps=1,
                      warmup_steps=warm, max_steps=warm+steps, init_loss_scale=128.0,
                      learning_rate=1e-4)
@@ -40,10 +52,9 @@ def training(mesh, rank, world, smoke):
                          in_shardings=(replica, replica, replica, replica, shards, shards),
                          out_shardings=(replica, replica, replica, replica))
     # A small cycle of distinct random next-token batches stays on device.
-    rng = np.random.default_rng(42 + rank)
     batches = []
-    for _ in range(4):
-        tok = rng.integers(0, cfg.vocab_size, (1, local_batch * jax.local_device_count(), cfg.seq_len + 1), dtype=np.int32)
+    for tok in token_cycle(rank, local_batch * jax.local_device_count(), cfg.seq_len,
+                           cfg.vocab_size, replay_v100):
         batches.append(tuple(distributed_array(mesh, shards.spec, a)
                              for a in (tok[:, :, :-1], tok[:, :, 1:])))
     indices = [jax.device_put(np.int32(i), replica) for i in range(warm + steps)]
@@ -68,6 +79,7 @@ def training(mesh, rank, world, smoke):
     tps = tc.micro_batch_size * cfg.seq_len / slowest.mean()
     result = dict(params=int(count_params(params)), seq_len=cfg.seq_len, local_batch=local_batch,
                   dtype=cfg.dtype, warmup=warm, steps=steps, global_batch=tc.micro_batch_size,
+                  measured_s=float(slowest.sum()), mean_ms=float(slowest.mean()*1000),
                   tokens_s=float(tps), tokens_s_gpu=float(tps/world),
                   median_ms=float(np.median(slowest)*1000), p95_ms=float(np.percentile(slowest, 95)*1000),
                   last_loss=float(losses[-1]), skipped=skipped)
