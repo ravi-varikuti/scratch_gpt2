@@ -38,24 +38,35 @@ shift
 SFT_DIR="/scratch/$USER/my_llm_data/vlm_sft_v1/prepared"
 CKPT_DIR="/scratch/$USER/my_llm_ckpts/vlm_sft_${SLURM_JOB_ID}"
 
-echo "Stage-2 SFT | init=$STAGE1_CKPT | data=$SFT_DIR | ckpt=$CKPT_DIR | nodes=${SLURM_NNODES:-1} ntasks=${SLURM_NTASKS:-1}"
-srun python -m vlm.train_vlm \
-    --config experiments/vlm_stage2_sft.yaml \
-    --stage sft \
-    --sft_dir "$SFT_DIR" \
-    --vlm_ckpt "$STAGE1_CKPT" \
-    --ckpt_dir "$CKPT_DIR" \
-    --batch_size 32 \
-    --grad_accum 1 \
-    --max_text_len 256 \
-    --one_epoch \
-    --learning_rate 3e-4 \
-    --llm_lr_mult 0.25 \
-    --loader_workers 6 \
-    --prefetch 2 \
-    --log_every 20 \
-    --val_every 500 \
-    --val_batches 4 \
-    --wandb_group vlm_sft_320m \
-    --run_name "sft_320m_${SLURM_JOB_ID}" \
+echo "Stage-2 SFT | init=$STAGE1_CKPT | data=$SFT_DIR | ckpt=$CKPT_DIR | nodes=${SLURM_NNODES:-1} ntasks=${SLURM_NTASKS:-1} CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-unset}"
+CMD=(
+    python -m vlm.train_vlm
+    --config experiments/vlm_stage2_sft.yaml
+    --stage sft
+    --sft_dir "$SFT_DIR"
+    --vlm_ckpt "$STAGE1_CKPT"
+    --ckpt_dir "$CKPT_DIR"
+    --batch_size 32
+    --grad_accum 1
+    --max_text_len 256
+    --one_epoch
+    --learning_rate 3e-4
+    --llm_lr_mult 0.25
+    --loader_workers 6
+    --prefetch 2
+    --log_every 20
+    --val_every 500
+    --val_batches 4
+    --wandb_group vlm_sft_320m
+    --run_name "sft_320m_${SLURM_JOB_ID}"
     "$@"
+)
+
+if [[ "${SLURM_NNODES:-1}" -eq 1 ]]; then
+    # Single node: run 1 process owning all allocated GPUs directly over NVLink
+    # (avoids Slurm --gpus-per-task splitting CUDA_VISIBLE_DEVICES across same-node tasks).
+    SLURM_NTASKS=1 "${CMD[@]}"
+else
+    # Multi-node: 1 process per task across InfiniBand via jax.distributed.initialize()
+    srun "${CMD[@]}"
+fi
