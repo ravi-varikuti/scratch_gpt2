@@ -9,16 +9,19 @@
 #SBATCH --time=06:00:00
 #SBATCH --output=logs/%x_%j.out
 
-# Multi-GPU Stage-2 Robotics Multimodal SFT (SPMD Data Parallel across 2x or 4x H100 / A100).
+# Multi-GPU & Multi-Node Stage-2 Robotics Multimodal SFT (JAX SPMD).
+# Works on 1 node (NVLink) OR across multiple nodes (InfiniBand via `srun`).
 # Usage:
-#   # 2x H100 (default, ~1.5-2 hrs for 1 full epoch of 540k pairs, B=32 = 16/GPU):
-#   sbatch slurm/train_sft.sbatch /path/to/stage1/best.pkl --run_name sft_320m_frozen_vis
+#   # 2x H100 on 1 node (default, ~1.5-2 hrs for 1 full 540k epoch, B=32):
+#   sbatch slurm/train_sft.sbatch ~/ckpts/vlm_stage1_best.pkl --run_name sft_320m_2xh100
 #
-#   # 4x H100 (< 1 hr for 1 full epoch, B=64 = 16/GPU):
-#   sbatch --gres=gpu:h100:4 slurm/train_sft.sbatch /path/to/stage1/best.pkl --batch_size 64 --run_name sft_320m_4xh100
+#   # 2x H100 across ANY 2 nodes (1 GPU per node via InfiniBand):
+#   sbatch --nodes=2 --ntasks=2 --ntasks-per-node=1 --gres=gpu:h100:1 \
+#       slurm/train_sft.sbatch ~/ckpts/vlm_stage1_best.pkl --run_name sft_320m_2n_h100
 #
-#   # Unfrozen SigLIP ablation:
-#   sbatch slurm/train_sft.sbatch /path/to/stage1/best.pkl --unfreeze_vision --vision_lr_mult 0.05 --run_name sft_320m_unfreeze_vis
+#   # 4x A100 80GB across ANY 4 nodes (1 GPU per node via InfiniBand):
+#   sbatch --nodes=4 --ntasks=4 --ntasks-per-node=1 --gres=gpu:a100:1 --constraint=gpu_type_a100_80gb \
+#       slurm/train_sft.sbatch ~/ckpts/vlm_stage1_best.pkl --batch_size 64 --run_name sft_320m_4n_a100
 
 set -eo pipefail
 mkdir -p logs
@@ -35,8 +38,8 @@ shift
 SFT_DIR="/scratch/$USER/my_llm_data/vlm_sft_v1/prepared"
 CKPT_DIR="/scratch/$USER/my_llm_ckpts/vlm_sft_${SLURM_JOB_ID}"
 
-echo "Stage-2 SFT | init=$STAGE1_CKPT | data=$SFT_DIR | ckpt=$CKPT_DIR"
-python -m vlm.train_vlm \
+echo "Stage-2 SFT | init=$STAGE1_CKPT | data=$SFT_DIR | ckpt=$CKPT_DIR | nodes=${SLURM_NNODES:-1} ntasks=${SLURM_NTASKS:-1}"
+srun python -m vlm.train_vlm \
     --config experiments/vlm_stage2_sft.yaml \
     --stage sft \
     --sft_dir "$SFT_DIR" \

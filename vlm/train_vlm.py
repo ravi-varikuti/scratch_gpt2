@@ -113,6 +113,11 @@ def parse_args():
 
 def main():
     args = parse_args()
+    if int(os.environ.get("SLURM_NTASKS", "1")) > 1:
+        jax.distributed.initialize()
+    is_main = jax.process_index() == 0
+    num_hosts = jax.process_count()
+    num_devices = jax.device_count()
     if args.one_epoch:
         if ((not args.llava_dir and not args.sft_dir) or args.llava_limit is not None
                 or args.grad_accum != 1 or args.benchmark_json or args.fixed_step_sweep):
@@ -147,10 +152,10 @@ def main():
     vlm_cfg = VLMConfig(llm=llm_cfg, vision=vis_cfg)
 
     # 2. Load pretrained LLM or Stage 1 VLM weights (replicated across all visible GPUs via SPMD)
-    num_devices = jax.device_count()
     assert args.batch_size % num_devices == 0, (
         f"--batch_size ({args.batch_size}) must be divisible by visible GPUs ({num_devices})"
     )
+    local_batch_size = args.batch_size // num_hosts
     mesh = Mesh(np.array(jax.devices()), axis_names=("data",))
     replicated = NamedSharding(mesh, P())
     img_batch_sharding = NamedSharding(mesh, P(None, "data", None, None, None))
@@ -164,7 +169,8 @@ def main():
         with open(ckpt_p, "rb") as f:
             ck = pickle.load(f)
         params = jax.tree_util.tree_map(lambda a: jnp.asarray(a, dtype=jnp.float32), ck["params"])
-        print(f"Loaded Stage 1 VLM weights from {ckpt_p}", flush=True)
+        if is_main:
+            print(f"Loaded Stage 1 VLM weights from {ckpt_p}", flush=True)
     else:
         llm_params = None
         if args.llm_ckpt:
@@ -172,21 +178,29 @@ def main():
             with open(ckpt_p, "rb") as f:
                 ck = pickle.load(f)
             llm_params = jax.tree_util.tree_map(lambda a: jnp.asarray(a, dtype=jnp.float32), ck["params"])
-            print(f"Loaded pretrained LLM weights from {ckpt_p}", flush=True)
+            if is_main:
+                print(f"Loaded pretrained LLM weights from {ckpt_p}", flush=True)
         params = init_vlm_params(key, vlm_cfg, llm_params=llm_params, vision_params=vis_params)
     params = jax.device_put(params, replicated)
 
     n_vis = count_params(params["vision"])
     n_proj = count_params(params["projector"])
     n_llm = count_params(params["llm"])
-    print(
-        f"Devices: {num_devices} | VLM Params | vision: {n_vis:,} | projector: {n_proj:,} | llm: {n_llm:,} | "
-        f"total: {n_vis + n_proj + n_llm:,} | stage={args.stage} | unfreeze_vision={args.unfreeze_vision}",
-        flush=True,
-    )
+    if is_main:
+        print(
+            f"Devices: {num_devices} ({num_hosts} host(s)) | VLM Params | vision: {n_vis:,} | "
+            f"projector: {n_proj:,} | llm: {n_llm:,} | total: {n_vis + n_proj + n_llm:,} | "
+            f"stage={args.stage} | unfreeze_vision={args.unfreeze_vision}",
+            flush=True,
+        )
 
-    # 3. Datasets
-    ds_args = dict(image_size=vis_cfg.image_size, max_text_len=args.max_text_len, seed=args.seed)
+    # 3. Datasets (each host gets a distinct shuffle seed for multi-node data parallelism)
+    ds_args = dict(image_size=vis_cfg.image_size, max_text_len=args.max_text_len,
+                   seed=args.seed + jax.process_index() * 1000)
+    val_batch_size = args.batch_size if args.val_batch_size is None else args.val_batch_size
+    if val_batch_size < 1 or val_batch_size % num_devices != 0:
+        raise ValueError(f"Validation batch size ({val_batch_size}) must be positive and divisible by {num_devices}")
+    local_val_batch = val_batch_size // num_hosts
     source_val_map = {}
     if args.llava_dir:
         from vlm.llava_data import LLaVAAlignment
@@ -195,36 +209,36 @@ def main():
         from vlm.sft_data import PreparedSFTDataset
         train_ds, val_ds = PreparedSFTDataset.splits(args.sft_dir, **ds_args)
         source_val_map = val_ds.source_val_batches(
-            args.batch_size if args.val_batch_size is None else args.val_batch_size,
+            local_val_batch,
             max_batches_per_source=max(1, args.val_batches),
         )
-        print(f"Per-source SFT validation enabled: {sorted(source_val_map.keys())}", flush=True)
+        if is_main:
+            print(f"Per-source SFT validation enabled: {sorted(source_val_map.keys())}", flush=True)
     else:
         train_ds, val_ds = (RoboticsVLMDataset(args.data_jsonl, stage=args.stage, split=split, **ds_args)
                             for split in ("train", "val"))
-    print(f"Dataset pairs | train: {len(train_ds):,} | val: {len(val_ds):,}", flush=True)
+    if is_main:
+        print(f"Dataset pairs | train: {len(train_ds):,} | val: {len(val_ds):,}", flush=True)
 
     effective = args.batch_size * args.grad_accum
     if args.one_epoch:
         args.max_steps = (len(train_ds) + effective - 1) // effective
         args.warmup_steps = max(1, round(args.max_steps * 0.05))
-        print(f"One epoch: {len(train_ds)} pairs, {args.max_steps} updates, "
-              f"{args.warmup_steps} warmup updates, peak LR {args.learning_rate}", flush=True)
+        if is_main:
+            print(f"One epoch: {len(train_ds)} pairs, {args.max_steps} updates, "
+                  f"{args.warmup_steps} warmup updates, peak LR {args.learning_rate}", flush=True)
     if args.fixed_step_sweep:
         if not (args.llava_dir and args.fixed_eval and 0 < args.warmup_steps < args.max_steps):
             raise ValueError("Fixed-step sweep needs LLaVA, fixed evaluation and valid warmup")
         if args.max_steps * effective > len(train_ds):
             raise ValueError("Not enough distinct training records for the requested update budget")
-    val_batch_size = args.batch_size if args.val_batch_size is None else args.val_batch_size
-    if val_batch_size < 1:
-        raise ValueError("Validation batch size must be positive")
     fixed_batches = None
     if args.fixed_eval:
-        if args.val_batches * val_batch_size > len(val_ds):
+        if args.val_batches * local_val_batch > len(val_ds):
             raise ValueError("Fixed validation exceeds the held-out split")
-        fixed_batches = [val_ds.sample_batch(val_batch_size) for _ in range(args.val_batches)]
-        # Keep the same training examples across trials despite the extra evaluation work.
-        print(f"Fixed evaluation: {args.val_batches * val_batch_size} examples", flush=True)
+        fixed_batches = [val_ds.sample_batch(local_val_batch) for _ in range(args.val_batches)]
+        if is_main:
+            print(f"Fixed evaluation: {args.val_batches * val_batch_size} examples", flush=True)
 
     # 4. Stage-aware optimizer & compiled train/eval steps
     freeze_vision = not (args.stage == "sft" and args.unfreeze_vision)
@@ -279,7 +293,7 @@ def main():
     )
 
     wandb_run = None
-    if not args.no_wandb:
+    if is_main and not args.no_wandb:
         import wandb
         wandb_run = wandb.init(
             project=args.project,
@@ -303,8 +317,10 @@ def main():
     best_val = float("inf")
     last_val = None
     curve = []
-    with training_batches(train_ds, args.batch_size, args.grad_accum, args.max_steps,
-                          args.loader_workers, args.prefetch, one_epoch=args.one_epoch) as next_batch:
+    # Use one_epoch=True in training_batches only when single-host (multi-host draws independent slices)
+    with training_batches(train_ds, local_batch_size, args.grad_accum, args.max_steps,
+                          args.loader_workers, args.prefetch,
+                          one_epoch=(args.one_epoch and num_hosts == 1)) as next_batch:
         for step in range(args.max_steps):
             images_seen = (step + 1) * effective
             if args.one_epoch:
@@ -312,10 +328,10 @@ def main():
             if args.benchmark_json:
                 start = time.perf_counter()
             imgs_np, in_np, tgt_np, mask_np = next_batch()
-            imgs = jax.device_put(imgs_np, img_batch_sharding)
-            in_ids = jax.device_put(in_np, tok_batch_sharding)
-            tgt_ids = jax.device_put(tgt_np, tok_batch_sharding)
-            masks = jax.device_put(mask_np, tok_batch_sharding)
+            imgs = jax.make_array_from_process_local_data(img_batch_sharding, imgs_np)
+            in_ids = jax.make_array_from_process_local_data(tok_batch_sharding, in_np)
+            tgt_ids = jax.make_array_from_process_local_data(tok_batch_sharding, tgt_np)
+            masks = jax.make_array_from_process_local_data(tok_batch_sharding, mask_np)
 
             if args.benchmark_json:
                 loaded = time.perf_counter()
@@ -340,10 +356,12 @@ def main():
                     raise FloatingPointError(f"Nonfinite loss or gradient at step {step}")
                 dt = time.perf_counter() - t0
                 t0 = time.perf_counter()
-                print(
-                    f"update {step + 1:5d} | loss {loss_f:.4f} | gnorm {gnorm_f:.3f} | lr {lr_f:.2e} | {dt:.2f}s",
-                    flush=True,
-                )
+                print_log = is_main
+                if print_log:
+                    print(
+                        f"update {step + 1:5d} | loss {loss_f:.4f} | gnorm {gnorm_f:.3f} | lr {lr_f:.2e} | {dt:.2f}s",
+                        flush=True,
+                    )
                 if wandb_run is not None:
                     metrics.update({"train/loss": loss_f, "train/grad_norm": gnorm_f, "train/lr": lr_f})
 
@@ -351,15 +369,15 @@ def main():
             if args.fixed_eval:
                 evaluate = (step + 1) % args.val_every == 0 or step + 1 == args.max_steps
             if evaluate:
-                batches = fixed_batches or (val_ds.sample_batch(val_batch_size) for _ in range(args.val_batches))
+                batches = fixed_batches or (val_ds.sample_batch(local_val_batch) for _ in range(args.val_batches))
                 vlosses, weights = [], []
                 for vim, vx, vy, vm in batches:
                     vlosses.append(float(eval_step(
                         params,
-                        jax.device_put(vim, eval_img_sharding),
-                        jax.device_put(vx, eval_tok_sharding),
-                        jax.device_put(vy, eval_tok_sharding),
-                        jax.device_put(vm, eval_tok_sharding),
+                        jax.make_array_from_process_local_data(eval_img_sharding, vim),
+                        jax.make_array_from_process_local_data(eval_tok_sharding, vx),
+                        jax.make_array_from_process_local_data(eval_tok_sharding, vy),
+                        jax.make_array_from_process_local_data(eval_tok_sharding, vm),
                     )))
                     weights.append(float(vm.sum()) if args.fixed_eval else 1.0)
                 vloss = float(np.average(vlosses, weights=weights))
@@ -367,7 +385,8 @@ def main():
                                   elapsed_s=time.perf_counter() - training_start, val_loss=vloss))
                 if not np.isfinite(vloss):
                     raise FloatingPointError("Nonfinite validation loss")
-                print(f"--- update {step + 1:5d} | val_loss {vloss:.4f} ---", flush=True)
+                if is_main:
+                    print(f"--- update {step + 1:5d} | val_loss {vloss:.4f} ---", flush=True)
                 if wandb_run is not None:
                     metrics["val/loss"] = vloss
                 if source_val_map:
@@ -377,36 +396,37 @@ def main():
                         for vim, vx, vy, vm in s_batches:
                             sl.append(float(eval_step(
                                 params,
-                                jax.device_put(vim, eval_img_sharding),
-                                jax.device_put(vx, eval_tok_sharding),
-                                jax.device_put(vy, eval_tok_sharding),
-                                jax.device_put(vm, eval_tok_sharding),
+                                jax.make_array_from_process_local_data(eval_img_sharding, vim),
+                                jax.make_array_from_process_local_data(eval_tok_sharding, vx),
+                                jax.make_array_from_process_local_data(eval_tok_sharding, vy),
+                                jax.make_array_from_process_local_data(eval_tok_sharding, vm),
                             )))
                             sw.append(float(vm.sum()) or 1.0)
                         src_scores[src_name] = float(np.average(sl, weights=sw))
-                    src_str = " | ".join(f"{k} {v:.3f}" for k, v in src_scores.items())
-                    print(f"    per-source: {src_str}", flush=True)
+                    if is_main:
+                        src_str = " | ".join(f"{k} {v:.3f}" for k, v in src_scores.items())
+                        print(f"    per-source: {src_str}", flush=True)
                     if wandb_run is not None:
                         for k, v in src_scores.items():
                             metrics[f"val/{k}"] = v
                 last_val = vloss
-                if args.one_epoch and vloss < best_val:
+                if is_main and args.one_epoch and vloss < best_val:
                     best_val = vloss
                     best_path = os.path.join(args.ckpt_dir, "best.pkl")
                     save_vlm_ckpt(best_path, step + 1, params, opt_state, vlm_cfg)
                     print(f"New best validation loss {best_val:.5f} -> {best_path}", flush=True)
                     if wandb_run is not None:
                         wandb_run.summary.update({"best_val_loss": best_val, "best_update": step + 1})
-                if not args.benchmark_json and step + 1 < args.max_steps:
+                if is_main and not args.benchmark_json and step + 1 < args.max_steps:
                     save_vlm_ckpt(ckpt_path, step + 1, params, opt_state, vlm_cfg)
                 t0 = time.perf_counter()
 
-            if metrics:
+            if is_main and metrics:
                 metrics.update(images_seen=images_seen, updates=step + 1,
                                elapsed_s=time.perf_counter() - training_start)
                 wandb_run.log(metrics, step=step)
 
-    if args.benchmark_json:
+    if is_main and args.benchmark_json:
         device = jax.local_devices()[0]
         stats = device.memory_stats() or {}
         report = dict(fixed_step_sweep=args.fixed_step_sweep, updates=args.max_steps,
@@ -431,7 +451,7 @@ def main():
                 wandb_run.summary["best_val_loss"] = min(p["val_loss"] for p in curve)
                 wandb_run.summary["final_val_loss"] = last_val
         print("Benchmark", report, flush=True)
-    else:
+    elif is_main:
         save_vlm_ckpt(ckpt_path, args.max_steps, params, opt_state, vlm_cfg)
         if args.one_epoch:
             print(f"Epoch completed: {images_seen} training pairs, best validation loss {best_val:.5f}", flush=True)
