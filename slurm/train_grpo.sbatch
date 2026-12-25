@@ -38,7 +38,7 @@ python -m vlm.grpo \
     --ckpt_dir "$CKPT_DIR" \
     --batch_size 8 \
     --group_size 8 \
-    --max_prompt_len 96 \
+    --max_prompt_len 160 \
     --max_new_tokens 64 \
     --temperature 0.8 \
     --beta_kl 0.02 \
