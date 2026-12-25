@@ -27,12 +27,15 @@ def summarize(rows):
                   f"{r['images_s']:9.1f}", "*" if r is best else "")
     winner = min(rows, key=lambda r: r["val_loss"])
     print("* Lowest final loss per batch. Overall so far:", winner["effective"], winner["peak_lr"])
-    if winner["peak_lr"] in (1e-4, 4e-3):
+    focused = 16 in groups or any(r["peak_lr"] in (0.003, 0.006, 0.008, 0.012) for r in rows)
+    batches = (16, 32, 64, 128) if focused else (32, 64, 128, 256, 512)
+    rates = (0.003, 0.004, 0.006, 0.008, 0.012) if focused else (1e-4, 3e-4, 1e-3, 2e-3, 4e-3)
+    if winner["peak_lr"] in (rates[0], rates[-1]):
         print("Winning LR is at the grid edge. Consider extending the sweep.")
-    if not all(groups.get(b) for b in (32, 64, 128, 256, 512)):
-        print("Need results at all five batch sizes for the scaling comparison.")
+    if not all(groups.get(b) for b in batches):
+        print("Need results at all batch sizes for the scaling comparison.")
         return
-    if len(rows) != 25:
+    if any({r["peak_lr"] for r in groups[b]} != set(rates) for b in batches):
         print("Incomplete LR grid. Interpret comparisons cautiously.")
     for images in (8192, 16384, 24576):
         target = min(p["val_loss"] for r in groups[128] for p in r["curve"] if p["images"] == images)

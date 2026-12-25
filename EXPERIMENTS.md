@@ -144,3 +144,30 @@ Running log of controlled ablations on a multi-GPU Slurm cluster (`FineWeb-Edu`,
 * **Day-1 Vanilla GPT-2 (`51M`, `val_loss 3.70`):** *"when the universe has been divided into three groups, there is a single unit... The first group of galaxies to be shown is the LHC. This has been called the LHC..."*
 * **Round 3 `c4_n85m` (`124M`, `val_loss 3.27`):** *"any mass can only exist in a state of constant conservation of energy that is in equilibrium with the rest of the universe... the universe is a closed system..."*
 * **Flagship (`322M × 10B`, `val_loss 2.81`):** *"nothing is wasted or destroyed. You cannot create or destroy energy... It was found in a law called the Second Law of Thermodynamics... In physics, energy is measured in joules..."*
+
+---
+
+## Single-image LLaVA alignment ablations
+
+The first sweep trained the 5.24M projector with SigLIP Base and the robotics-annealed 322M LLM frozen. Each run used seed 0, 32,768 training pairs from the same 50K subset, 2,048 warmup images, and 384 fixed validation examples every 2,048 images. Values below are final token-weighted caption validation losses from all 25 completed runs.
+
+| Effective batch | 0.0001 | 0.0003 | 0.001 | 0.002 | 0.004 |
+|---:|---:|---:|---:|---:|---:|
+| 32 | 4.363 | 3.901 | 3.725 | 3.662 | **3.641** |
+| 64 | 4.487 | 4.097 | 3.762 | 3.693 | **3.666** |
+| 128 | 4.611 | 4.244 | 3.876 | 3.773 | **3.728** |
+| 256 | 4.765 | 4.433 | 4.105 | 3.998 | **3.909** |
+| 512 | 4.919 | 4.680 | 4.300 | **4.241** | 4.395 |
+
+Batch 32 and peak LR 0.004 won at the edges of the grid. Doubling from 128 to 256 reduced updates to reach loss 3.971 from 128 to 104 (1.23×). The scaling estimate depends on the loss target and training budget.
+
+### Follow-up grid
+
+The default array tests batches 16, 32, 64 and 128 with peak rates 0.003, 0.004, 0.006, 0.008 and 0.012. The 0.004 trials at batches 32–128 repeat the first sweep with the same seed. Microbatch size is 32 except for batch 16, which uses 16. Both grids keep the same image budgets. Neither array has a user-defined concurrency limit.
+
+```bash
+mkdir -p logs
+sbatch slurm/llava_sweep.sbatch "$CKPT"
+# Optional replay of the original 25 trials
+sbatch --array=0-24 slurm/llava_sweep.sbatch "$CKPT" original
+```
