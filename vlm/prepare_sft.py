@@ -11,11 +11,13 @@ import math
 import os
 from pathlib import Path
 import random
+import re
 import tarfile
 import time
 from zipfile import ZipFile
 
 from PIL import Image
+from vlm.vlm_data import expand_record_to_pairs
 
 # Dataset ID, immutable Hub revision and path filters. No planning videos or depth archives.
 SOURCES = {
@@ -94,6 +96,27 @@ def dialogue(turns):
             return []
         result.append({"from": "human" if i % 2 == 0 else "gpt", "value": value})
     return result if len(result) % 2 == 0 else []
+
+
+_UNIT_PAIR_RE = re.compile(r"\(\s*(0?\.\d+|1\.0+)\s*,\s*(0?\.\d+|1\.0+)\s*\)")
+
+
+def normalize_robopoint_turns(turns):
+    """Convert RoboPoint [0, 1] float point lists like [(0.42, 0.61), ...] to unified [0, 1000] ints."""
+    if not turns:
+        return turns
+    out = [dict(t) for t in turns]
+    for i in range(1, len(out), 2):
+        ans = out[i]["value"]
+        matches = _UNIT_PAIR_RE.findall(ans)
+        if matches:
+            pts = [[min(1000, max(0, round(float(x) * 1000))),
+                    min(1000, max(0, round(float(y) * 1000)))] for x, y in matches]
+            out[i]["value"] = json.dumps(pts, separators=(",", ":"))
+            q = out[i - 1]["value"]
+            if "0 to 1000" not in q and "[0, 1000]" not in q:
+                out[i - 1]["value"] = q + " Use image coordinates from 0 to 1000."
+    return out
 
 
 def qa(question, answer):
@@ -208,7 +231,7 @@ def parquet(root, cap, rng, kind):
                     image = row["images"][0]
                     name = str(row["sample_id"])
                     group = name
-                    turns = dialogue(row["conversations"])
+                    turns = normalize_robopoint_turns(dialogue(row["conversations"]))
                 raw = image["bytes"] if isinstance(image, dict) else image
                 if not raw:
                     raise ValueError(f"Missing embedded image in {path} at {offset+j}")
@@ -272,8 +295,107 @@ def build(root, out, source, limit=0):
     return stats
 
 
-def split(out, sources):
-    """Keep identical bytes and related frames together even when multiple sources overlap."""
+def build_local_robotics(jsonl_path: Path, out: Path, limit: int = 0):
+    """Pack SAM2+Depth robotics_vlm_dataset.jsonl (<think> QA, 2D grasp points, plans) into ZIP+JSONL."""
+    source = "robotics_local"
+    marker = out / f"{source}.done.json"
+    zip_path = out / f"{source}.zip"
+    records_path = out / f"{source}.jsonl"
+    if marker.exists() and zip_path.is_file() and records_path.is_file():
+        return json.loads(marker.read_text())
+
+    counts = Counter()
+    rejects = Counter()
+    seen = set()
+    with ZipFile(zip_path, "w", allowZip64=True) as archive, records_path.open("w") as fout:
+        for line in jsonl_path.open(encoding="utf-8"):
+            if not line.strip():
+                continue
+            rec = json.loads(line)
+            pairs = expand_record_to_pairs(rec, stage="sft")
+            if not pairs:
+                continue
+            img_p = Path(pairs[0][0])
+            if not img_p.is_file():
+                rejects["missing_image"] += 1
+                continue
+            raw = img_p.read_bytes()
+            digest = hashlib.sha256(raw).hexdigest()
+            if digest not in seen:
+                try:
+                    with Image.open(io.BytesIO(raw)) as im:
+                        im.load()
+                except (OSError, ValueError, Image.DecompressionBombError):
+                    rejects["bad_image"] += 1
+                    continue
+                archive.writestr(digest, raw)
+                seen.add(digest)
+            for idx, (_, prompt, target) in enumerate(pairs):
+                q = prompt.replace("User:", "").replace("\nAssistant:", "").strip()
+                turns = qa(q, target)
+                if not turns:
+                    continue
+                row = dict(source=source, source_id=f"{img_p.name}#{idx}",
+                           group=f"{source}/{rec.get('source', 'robot')}/{img_p.name}",
+                           archive=zip_path.name, image=digest, conversations=turns)
+                fout.write(json.dumps(row, ensure_ascii=False) + "\n")
+                counts[source] += 1
+                if limit and counts[source] >= limit:
+                    break
+            if limit and counts[source] >= limit:
+                break
+    stats = dict(counts=counts, rejects=rejects, unique_images=len(seen), upstream=str(jsonl_path))
+    marker.write_text(json.dumps(stats, indent=2))
+    print(source, stats, flush=True)
+    return stats
+
+
+def build_embodied_synth(jsonl_paths: list[Path], out: Path, cap: int = 20000):
+    """Pack text-only Nemotron-30B embodied <think> traces so SFT preserves CoT reasoning."""
+    source = "embodied_think"
+    marker = out / f"{source}.done.json"
+    records_path = out / f"{source}.jsonl"
+    if marker.exists() and records_path.is_file():
+        return json.loads(marker.read_text())
+
+    rng = random.Random(42)
+    def iter_rows():
+        for p in sorted(jsonl_paths):
+            with p.open(encoding="utf-8") as f:
+                for line in f:
+                    if not line.strip():
+                        continue
+                    r = json.loads(line)
+                    txt = r.get("text", "")
+                    if "### Reasoning and Plan\n" not in txt or "<think>" not in txt:
+                        continue
+                    q_part, a_part = txt.split("### Reasoning and Plan\n", 1)
+                    q_part = q_part.replace("### Robotics Task\n", "").strip()
+                    turns = qa(q_part, a_part.strip())
+                    if turns:
+                        yield r.get("id", "embodied"), turns
+
+    selected = choose(iter_rows(), cap, rng)
+    counts = Counter()
+    with records_path.open("w") as fout:
+        for sid, turns in selected:
+            row = dict(source=source, source_id=str(sid), group=f"{source}/{sid}",
+                       archive=None, image=None, conversations=turns)
+            fout.write(json.dumps(row, ensure_ascii=False) + "\n")
+            counts[source] += 1
+    stats = dict(counts=counts, unique_images=0, upstream=[str(p) for p in jsonl_paths])
+    marker.write_text(json.dumps(stats, indent=2))
+    print(source, stats, flush=True)
+    return stats
+
+
+def split(out, sources, train_repeats: dict[str, int] | None = None):
+    """Keep identical bytes and related frames together even when multiple sources overlap.
+
+    `train_repeats` optionally upsamples underrepresented robotics sources in `train.jsonl`
+    ONLY (never duplicating validation examples).
+    """
+    train_repeats = train_repeats or {}
     parents = {}
     def find(key):
         while key in parents and parents[key] != key:
@@ -291,17 +413,25 @@ def split(out, sources):
     images = {}
     for _, row in rows():
         group = row["group"]
-        previous = images.setdefault(row["image"], group)
-        left, right = find(previous), find(group)
-        if left != right:
-            parents[max(left, right)] = min(left, right)
+        img = row.get("image")
+        if img:
+            previous = images.setdefault(img, group)
+            left, right = find(previous), find(group)
+            if left != right:
+                parents[max(left, right)] = min(left, right)
     counts = {"train": Counter(), "val": Counter()}
     with (out / "train.jsonl.tmp").open("w") as train, (out / "val.jsonl.tmp").open("w") as val:
         for line, row in rows():
             group = find(row["group"])
             is_val = int(hashlib.sha256(group.encode()).hexdigest()[:8], 16) % 100 == 0
-            counts["val" if is_val else "train"][row["source"]] += 1
-            (val if is_val else train).write(line)
+            if is_val:
+                counts["val"][row["source"]] += 1
+                val.write(line)
+            else:
+                rep = max(1, int(train_repeats.get(row["source"], 1)))
+                counts["train"][row["source"]] += rep
+                for _ in range(rep):
+                    train.write(line)
     for key in counts:
         os.replace(out / f"{key}.jsonl.tmp", out / f"{key}.jsonl")
     return counts
@@ -313,11 +443,22 @@ def main():
     parser.add_argument("--sources", nargs="+", choices=list(SOURCES), default=list(SOURCES))
     parser.add_argument("--pilot", action="store_true", help="COCO, two RoboPoint shards and one DROID shard")
     parser.add_argument("--offline", action="store_true", help="Build from existing downloads")
+    parser.add_argument("--robotics_jsonl", type=Path, default=None,
+                        help="Optional local SAM2+Depth robotics_vlm_dataset.jsonl to pack into SFT mix")
+    parser.add_argument("--robotics_repeat", type=int, default=5,
+                        help="Train-only upsample factor for local SAM2+Depth robotics pairs")
+    parser.add_argument("--embodied_synth_jsonl", type=Path, nargs="*", default=None,
+                        help="Optional Nemotron-30B embodied_shard_*.jsonl for <think> CoT replay")
+    parser.add_argument("--embodied_cap", type=int, default=20000,
+                        help="Max text-only embodied <think> replay pairs")
+    parser.add_argument("--share_repeat", type=int, default=3,
+                        help="Train-only upsample factor for ShareRobot affordance & trajectory")
     args = parser.parse_args()
     sources = ["llava", "robopoint", "trace"] if args.pilot else list(dict.fromkeys(args.sources))
     out = args.root / ("pilot" if args.pilot else "prepared")
     out.mkdir(parents=True, exist_ok=True)
     stats = {}
+    all_sources = list(sources)
     for source in sources:
         raw = args.root / "raw" / source
         if not all((out / f"{source}.{suffix}").is_file() for suffix in ("done.json", "zip", "jsonl")):
@@ -325,8 +466,22 @@ def main():
                 download(raw, source, args.pilot)
             check_files(raw, source, args.pilot)
         stats[source] = build(raw, out, source, limit=100 if args.pilot else 0)
-    counts = split(out, sources)
-    summary = dict(sources=stats, splits=counts, requested_caps=CAPS, pilot=args.pilot)
+    if args.robotics_jsonl and args.robotics_jsonl.is_file():
+        stats["robotics_local"] = build_local_robotics(args.robotics_jsonl, out, limit=100 if args.pilot else 0)
+        all_sources.append("robotics_local")
+    if args.embodied_synth_jsonl:
+        existing = [p for p in args.embodied_synth_jsonl if p.is_file()]
+        if existing:
+            stats["embodied_think"] = build_embodied_synth(existing, out, cap=200 if args.pilot else args.embodied_cap)
+            all_sources.append("embodied_think")
+    train_repeats = {
+        "affordance": args.share_repeat,
+        "trajectory": args.share_repeat,
+        "robotics_local": args.robotics_repeat,
+    }
+    counts = split(out, all_sources, train_repeats=train_repeats)
+    summary = dict(sources=stats, splits=counts, requested_caps=CAPS,
+                   train_repeats=train_repeats, pilot=args.pilot)
     (out / "summary.json").write_text(json.dumps(summary, indent=2))
     print("Prepared", out, json.dumps(counts, indent=2), flush=True)
 

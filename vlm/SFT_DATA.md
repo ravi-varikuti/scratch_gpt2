@@ -1,6 +1,6 @@
 # Single-image SFT preparation
 
-Run from the repository root on Palmetto. This CPU job uses scratch storage and the existing
+Run from the repository root on your HPC cluster. This CPU job uses scratch storage and the existing
 `jax-ai-stack` environment. Missing PyArrow and ijson wheels go under the scratch dataset
 directory, leaving the environment intact. If your account has a Hugging Face login, make
 sure it is available under the cluster's scratch HF_HOME or via HF_TOKEN, especially for
@@ -23,10 +23,12 @@ current source is rebuilt if necessary. Only one preparation job can write at a 
 | Dataset | Selected content | Maximum conversations before validation |
 |---|---|---:|
 | [LLaVA-Instruct](https://huggingface.co/datasets/liuhaotian/LLaVA-Instruct-150K) | COCO train2017 subset of llava_v1_5_mix665k.json, [image mirror](https://huggingface.co/datasets/danasone/coco2017) | 200,000 |
-| [RoboPoint](https://huggingface.co/datasets/wentao-yuan/robopoint-data) | [Community Parquet repack](https://huggingface.co/datasets/ChopinChen/Molmo2-ER-RoboPoint-parquet), object and region references | 75,000 each |
+| [RoboPoint](https://huggingface.co/datasets/wentao-yuan/robopoint-data) | [Community Parquet repack](https://huggingface.co/datasets/ChopinChen/Molmo2-ER-RoboPoint-parquet), object and region references normalized to 0–1000 | 75,000 each |
 | [TraceSpatial](https://huggingface.co/datasets/VCG-EAI/TraceSpatial-Trace) | DROID waypoint QA, coordinates and depths retained as provided | 62,000 |
-| [ShareRobot](https://huggingface.co/datasets/BAAI/ShareRobot) | Interaction boxes and gripper trajectories normalized to 0–1000 | 6,500 each |
+| [ShareRobot](https://huggingface.co/datasets/BAAI/ShareRobot) | Interaction boxes and gripper trajectories normalized to 0–1000 (3× train upsampling) | 6,500 each (19,500 train) |
 | [RefSpatial](https://huggingface.co/datasets/JingkunAn/RefSpatial) | Single RGB view, 3D choice QA | 75,000 |
+| Local SAM2+Depth Robotics *(optional)* | Multi-cam robot `<think>` spatial QA, 2D grasp points (0–1000), plans (5× train upsampling) | All available |
+| Nemotron Embodied `<think>` *(optional)* | Text-only `<think>` manipulation & failure-recovery replay (`archive=null`) | 20,000 |
 
 Caps are sampling targets, not guarantees. Verify each upstream dataset's terms before use.
 The default selection excludes the general QA in RoboPoint and ShareRobot planning videos.

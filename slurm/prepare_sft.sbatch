@@ -26,4 +26,16 @@ for package in pyarrow ijson; do
         python -m pip install --only-binary=:all: --no-deps --target "$root/readers" "$package"
     fi
 done
-python -m vlm.prepare_sft --root "$root" "$@"
+EXTRA_ARGS=()
+# Auto-include local SAM2+Depth robotics JSONL and Nemotron embodied <think> shards if present on scratch
+ROBOTICS_JSONL="/scratch/$USER/my_llm_data/robotics_vision_data/robotics_vlm_dataset.jsonl"
+if [[ -f "$ROBOTICS_JSONL" ]]; then
+    EXTRA_ARGS+=(--robotics_jsonl "$ROBOTICS_JSONL" --robotics_repeat 5)
+fi
+shopt -s nullglob
+EMBODIED_SHARDS=(/scratch/$USER/my_llm_data/synth/embodied_shard_*.jsonl)
+if (( ${#EMBODIED_SHARDS[@]} > 0 )); then
+    EXTRA_ARGS+=(--embodied_synth_jsonl "${EMBODIED_SHARDS[@]}" --embodied_cap 20000)
+fi
+
+python -m vlm.prepare_sft --root "$root" --share_repeat 3 "${EXTRA_ARGS[@]}" "$@"

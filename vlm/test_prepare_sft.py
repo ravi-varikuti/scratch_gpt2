@@ -11,7 +11,10 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from PIL import Image
 
-from vlm.prepare_sft import SOURCES, build, check_files, split, qa, share_dialogue
+from vlm.prepare_sft import (
+    SOURCES, build, build_embodied_synth, check_files,
+    normalize_robopoint_turns, split, qa, share_dialogue,
+)
 
 
 def png(i):
@@ -78,3 +81,23 @@ class PreparationTest(unittest.TestCase):
             self.assertEqual(len(record["conversations"]), 4)
             with ZipFile(out / record["archive"]) as z:
                 self.assertEqual(z.read(record["image"]), png(0))
+
+    def test_robopoint_norm_upsample_and_embodied(self):
+        turns = qa("Point to the mug.", "[(0.421, 0.615), (0.500, 0.312)]")
+        norm = normalize_robopoint_turns(turns)
+        self.assertEqual(norm[1]["value"], "[[421,615],[500,312]]")
+        self.assertIn("0 to 1000", norm[0]["value"])
+
+        with TemporaryDirectory() as tmp:
+            out = Path(tmp) / "out"
+            out.mkdir()
+            synth_p = Path(tmp) / "embodied_shard_00.jsonl"
+            with synth_p.open("w") as f:
+                for i in range(10):
+                    txt = f"### Robotics Task\nPick bolt {i}\n\n### Reasoning and Plan\n<think>Check clearance {i}</think>\n1. Grasp."
+                    f.write(json.dumps({"id": f"e{i}", "text": txt}) + "\n")
+            stats = build_embodied_synth([synth_p], out, cap=10)
+            self.assertEqual(stats["counts"]["embodied_think"], 10)
+            counts = split(out, ["embodied_think"], train_repeats={"embodied_think": 2})
+            self.assertEqual(counts["train"]["embodied_think"] % 2, 0)
+            self.assertEqual(counts["train"]["embodied_think"] // 2 + counts["val"]["embodied_think"], 10)
