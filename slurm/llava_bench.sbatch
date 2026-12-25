@@ -4,6 +4,7 @@
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=48G
 #SBATCH --gres=gpu:a100:1
+#SBATCH --constraint=gpu_type_a100_80gb
 #SBATCH --time=01:00:00
 #SBATCH --output=logs/%x_%j.out
 # sbatch slurm/llava_bench.sbatch CHECKPOINT [MICROBATCH_FOR_LR_SWEEP]
