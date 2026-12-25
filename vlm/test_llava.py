@@ -39,11 +39,21 @@ class TestAlignment(unittest.TestCase):
                 self.assertEqual(train.enc.decode(x[0,:np.argmax(m[0])+1].tolist()),
                                  "User: Describe this.\nAssistant: ")
                 self.assertEqual(y[0,m[0]>0].tolist(), train.enc.encode("red square")+[train.eot])
-            subprocess.run([sys.executable, "-m", "vlm.train_vlm", "--llava_dir", tmp,
+            cmd = [sys.executable, "-m", "vlm.train_vlm", "--llava_dir", tmp,
                             "--llava_limit", "10", "--random_siglip", "--no_wandb",
                             "--ckpt_dir", tmp, "--max_steps", "3", "--warmup_steps", "1",
                             "--batch_size", "2", "--grad_accum", "2", "--max_text_len", "32",
                             "--n_layers", "1", "--d_model", "64", "--hidden_dim", "128",
                             "--num_heads", "4", "--log_every", "1", "--val_every", "2",
-                            "--val_batches", "1"], check=True)
+                            "--val_batches", "1"]
+            subprocess.run(cmd, check=True)
             self.assertTrue((root / "latest.pkl").is_file())
+            report = root / "metrics.json"
+            subprocess.run(cmd + ["--benchmark_json", str(report), "--benchmark_skip", "1",
+                                  "--ckpt_dir", str(root / "bench")], check=True)
+            metrics = json.loads(report.read_text())
+            self.assertEqual(metrics["effective"], 4)
+            self.assertEqual(metrics["steps"], 2)
+            self.assertGreater(metrics["images_s"], 0)
+            self.assertTrue(np.isfinite(metrics["val_loss"]))
+            self.assertFalse((root / "bench" / "latest.pkl").exists())

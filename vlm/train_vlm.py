@@ -18,6 +18,7 @@ Usage:
       --vlm_ckpt checkpoints/vlm_stage1_align/latest.pkl
 """
 import argparse
+import json
 import os
 import pickle
 import time
@@ -83,6 +84,9 @@ def parse_args():
     p.add_argument("--project", type=str, default="jax-robotics-vlm")
     p.add_argument("--run_name", type=str, default=None)
 
+    p.add_argument("--benchmark_json", help="Write timing metrics instead of saving checkpoints")
+    p.add_argument("--benchmark_skip", type=int, default=3, help="Untimed initial optimizer steps")
+
     # Small model overrides for smoke tests
     p.add_argument("--dtype", choices=["float32", "float16", "bfloat16"], default=None)
     p.add_argument("--n_layers", type=int, default=None)
@@ -95,6 +99,8 @@ def parse_args():
 
 def main():
     args = parse_args()
+    if args.benchmark_json and not 1 <= args.benchmark_skip < args.max_steps:
+        raise ValueError("Benchmark requires at least one warmup and one measured step")
     if args.llava_dir and args.stage != "align":
         raise ValueError("LLaVA-Pretrain is only for alignment")
     if args.llava_limit is not None and not args.llava_dir:
@@ -211,7 +217,11 @@ def main():
     # 5. Training loop
     t0 = time.perf_counter()
     ckpt_path = os.path.join(args.ckpt_dir, "latest.pkl")
+    durations, load_times = [], []
+    last_val = None
     for step in range(args.max_steps):
+        if args.benchmark_json:
+            start = time.perf_counter()
         # Sample grad_accum microbatches
         mb_im, mb_x, mb_y, mb_m = zip(*(train_ds.sample_batch(args.batch_size) for _ in range(args.grad_accum)))
         imgs = jnp.asarray(np.stack(mb_im, axis=0))
@@ -219,9 +229,20 @@ def main():
         tgt_ids = jnp.asarray(np.stack(mb_y, axis=0))
         masks = jnp.asarray(np.stack(mb_m, axis=0))
 
+        if args.benchmark_json:
+            loaded = time.perf_counter()
         params, opt_state, loss, gnorm, lr = train_step(
             params, opt_state, jnp.array(step, dtype=jnp.int32), imgs, in_ids, tgt_ids, masks
         )
+
+        if args.benchmark_json:
+            # Include input I/O, transfers and the entire optimizer update, even with async JAX.
+            jax.block_until_ready((params, opt_state, loss, gnorm))
+            if step >= args.benchmark_skip:
+                durations.append(time.perf_counter() - start)
+                load_times.append(loaded - start)
+            if not np.isfinite([float(loss), float(gnorm)]).all():
+                raise FloatingPointError(f"Nonfinite benchmark step {step}")
 
         if step % args.log_every == 0 or step == args.max_steps - 1:
             loss_f, gnorm_f, lr_f = float(loss), float(gnorm), float(lr)
@@ -247,11 +268,28 @@ def main():
             print(f"--- step {step:5d} | val_loss {vloss:.4f} ---", flush=True)
             if wandb_run is not None:
                 wandb_run.log({"val/loss": vloss}, step=step)
-            save_vlm_ckpt(ckpt_path, step + 1, params, opt_state, vlm_cfg)
+            last_val = vloss
+            if not args.benchmark_json:
+                save_vlm_ckpt(ckpt_path, step + 1, params, opt_state, vlm_cfg)
             t0 = time.perf_counter()
 
-    save_vlm_ckpt(ckpt_path, args.max_steps, params, opt_state, vlm_cfg)
-    print(f"Saved final VLM checkpoint -> {ckpt_path}", flush=True)
+    if args.benchmark_json:
+        device = jax.local_devices()[0]
+        stats = device.memory_stats() or {}
+        effective = args.batch_size * args.grad_accum
+        report = dict(device=device.device_kind, micro=args.batch_size, accum=args.grad_accum,
+                      effective=effective, peak_lr=args.learning_rate, steps=len(durations),
+                      images_s=effective * len(durations) / sum(durations),
+                      median_ms=float(np.median(durations)) * 1000,
+                      loader_pct=100 * sum(load_times) / sum(durations),
+                      peak_bytes=stats.get("peak_bytes_in_use"), limit_bytes=stats.get("bytes_limit"),
+                      final_loss=float(loss), val_loss=last_val)
+        with open(args.benchmark_json, "w") as f:
+            json.dump(report, f, allow_nan=False)
+        print("Benchmark", report, flush=True)
+    else:
+        save_vlm_ckpt(ckpt_path, args.max_steps, params, opt_state, vlm_cfg)
+        print(f"Saved final VLM checkpoint -> {ckpt_path}", flush=True)
     if wandb_run is not None:
         wandb_run.finish()
 
