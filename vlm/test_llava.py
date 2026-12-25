@@ -74,3 +74,22 @@ class TestAlignment(unittest.TestCase):
             self.assertGreater(metrics["images_s"], 0)
             self.assertTrue(np.isfinite(metrics["val_loss"]))
             self.assertFalse((root / "bench" / "latest.pkl").exists())
+
+            epoch, _ = LLaVAAlignment.splits(root, 64, 32, 0)
+            with epoch.archive, training_batches(epoch, 4, 1, 5, 2, 2, one_epoch=True) as take:
+                counts = [int((take()[3].sum(axis=-1) > 0).sum()) for _ in range(5)]
+                self.assertEqual(counts, [4, 4, 4, 4, 2])
+                self.assertIsNone(next(epoch.order, None))
+
+            epoch_cmd = cmd.copy()
+            i = epoch_cmd.index("--llava_limit")
+            del epoch_cmd[i:i+2]
+            result = subprocess.run(epoch_cmd + ["--one_epoch", "--batch_size", "4", "--grad_accum", "1",
+                                    "--val_batch_size", "2", "--learning_rate", "0.008",
+                                    "--loader_workers", "2", "--prefetch", "2",
+                                    "--ckpt_dir", str(root / "epoch")],
+                                    check=True, stdout=subprocess.PIPE, text=True)
+            self.assertIn("Epoch completed: 18 training pairs", result.stdout)
+            self.assertIn("update     5 | loss", result.stdout)
+            for name in ("best.pkl", "latest.pkl"):
+                self.assertTrue((root / "epoch" / name).is_file())

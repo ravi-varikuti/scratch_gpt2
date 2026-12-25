@@ -75,6 +75,8 @@ def parse_args():
     p.add_argument("--batch_size", type=int, default=8)
     p.add_argument("--grad_accum", type=int, default=4)
     p.add_argument("--max_text_len", type=int, default=256)
+    p.add_argument("--one_epoch", action="store_true",
+                   help="Use every LLaVA training pair once with 5%% warmup and fixed evaluation")
     p.add_argument("--max_steps", type=int, default=2000)
     p.add_argument("--warmup_steps", type=int, default=100)
     p.add_argument("--learning_rate", type=float, default=1e-3)
@@ -109,6 +111,11 @@ def parse_args():
 
 def main():
     args = parse_args()
+    if args.one_epoch:
+        if (not args.llava_dir or args.llava_limit is not None or args.grad_accum != 1
+                or args.benchmark_json or args.fixed_step_sweep):
+            raise ValueError("--one_epoch requires full LLaVA, grad_accum=1 and no benchmark flags")
+        args.fixed_eval = True
     if args.benchmark_json and not 1 <= args.benchmark_skip < args.max_steps:
         raise ValueError("Benchmark requires at least one warmup and one measured step")
     if args.llava_dir and args.stage != "align":
@@ -175,6 +182,11 @@ def main():
     print(f"Dataset pairs | train: {len(train_ds):,} | val: {len(val_ds):,}", flush=True)
 
     effective = args.batch_size * args.grad_accum
+    if args.one_epoch:
+        args.max_steps = (len(train_ds) + effective - 1) // effective
+        args.warmup_steps = max(1, round(args.max_steps * 0.05))
+        print(f"One epoch: {len(train_ds)} pairs, {args.max_steps} updates, "
+              f"{args.warmup_steps} warmup updates, peak LR {args.learning_rate}", flush=True)
     if args.fixed_step_sweep:
         if not (args.llava_dir and args.fixed_eval and 0 < args.warmup_steps < args.max_steps):
             raise ValueError("Fixed-step sweep needs LLaVA, fixed evaluation and valid warmup")
@@ -201,7 +213,7 @@ def main():
         unfreeze_vision=args.unfreeze_vision,
         vision_lr_mult=args.vision_lr_mult,
         llm_lr_mult=args.llm_lr_mult,
-        update_schedule=args.fixed_step_sweep,
+        update_schedule=args.fixed_step_sweep or args.one_epoch,
     )
     opt_state = tx.init(params)
 
@@ -255,11 +267,15 @@ def main():
     training_start = t0 = time.perf_counter()
     ckpt_path = os.path.join(args.ckpt_dir, "latest.pkl")
     durations, load_times = [], []
+    best_val = float("inf")
     last_val = None
     curve = []
     with training_batches(train_ds, args.batch_size, args.grad_accum, args.max_steps,
-                          args.loader_workers, args.prefetch) as next_batch:
+                          args.loader_workers, args.prefetch, one_epoch=args.one_epoch) as next_batch:
         for step in range(args.max_steps):
+            images_seen = (step + 1) * effective
+            if args.one_epoch:
+                images_seen = min(images_seen, len(train_ds))
             if args.benchmark_json:
                 start = time.perf_counter()
             imgs, in_ids, tgt_ids, masks = map(jnp.asarray, next_batch())
@@ -303,7 +319,7 @@ def main():
                     vlosses.append(float(eval_step(params, *map(jnp.asarray, (vim, vx, vy, vm)))))
                     weights.append(float(vm.sum()) if args.fixed_eval else 1.0)
                 vloss = float(np.average(vlosses, weights=weights))
-                curve.append(dict(updates=step + 1, images=(step + 1) * args.batch_size * args.grad_accum,
+                curve.append(dict(updates=step + 1, images=images_seen,
                                   elapsed_s=time.perf_counter() - training_start, val_loss=vloss))
                 if not np.isfinite(vloss):
                     raise FloatingPointError("Nonfinite validation loss")
@@ -311,12 +327,19 @@ def main():
                 if wandb_run is not None:
                     metrics["val/loss"] = vloss
                 last_val = vloss
-                if not args.benchmark_json:
+                if args.one_epoch and vloss < best_val:
+                    best_val = vloss
+                    best_path = os.path.join(args.ckpt_dir, "best.pkl")
+                    save_vlm_ckpt(best_path, step + 1, params, opt_state, vlm_cfg)
+                    print(f"New best validation loss {best_val:.5f} -> {best_path}", flush=True)
+                    if wandb_run is not None:
+                        wandb_run.summary.update({"best_val_loss": best_val, "best_update": step + 1})
+                if not args.benchmark_json and step + 1 < args.max_steps:
                     save_vlm_ckpt(ckpt_path, step + 1, params, opt_state, vlm_cfg)
                 t0 = time.perf_counter()
 
             if metrics:
-                metrics.update(images_seen=(step + 1) * effective, updates=step + 1,
+                metrics.update(images_seen=images_seen, updates=step + 1,
                                elapsed_s=time.perf_counter() - training_start)
                 wandb_run.log(metrics, step=step)
 
@@ -347,6 +370,10 @@ def main():
         print("Benchmark", report, flush=True)
     else:
         save_vlm_ckpt(ckpt_path, args.max_steps, params, opt_state, vlm_cfg)
+        if args.one_epoch:
+            print(f"Epoch completed: {images_seen} training pairs, best validation loss {best_val:.5f}", flush=True)
+            if wandb_run is not None:
+                wandb_run.summary["final_val_loss"] = last_val
         print(f"Saved final VLM checkpoint -> {ckpt_path}", flush=True)
     if wandb_run is not None:
         wandb_run.finish()
