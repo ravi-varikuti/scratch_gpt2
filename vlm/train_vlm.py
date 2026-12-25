@@ -169,12 +169,18 @@ def main():
     eval_img_sharding = NamedSharding(mesh, P("data", None, None, None))
     eval_tok_sharding = NamedSharding(mesh, P("data", None))
 
+    def to_replicated(tree):
+        return jax.tree_util.tree_map(
+            lambda a: jax.make_array_from_process_local_data(replicated, np.asarray(a, dtype=np.float32)),
+            tree,
+        )
+
     key = jax.random.PRNGKey(args.seed)
     if args.vlm_ckpt and os.path.exists(os.path.expanduser(args.vlm_ckpt)):
         ckpt_p = os.path.expanduser(args.vlm_ckpt)
         with open(ckpt_p, "rb") as f:
             ck = pickle.load(f)
-        params = jax.tree_util.tree_map(lambda a: jnp.asarray(a, dtype=jnp.float32), ck["params"])
+        params = to_replicated(ck["params"])
         if is_main:
             print(f"Loaded Stage 1 VLM weights from {ckpt_p}", flush=True)
     else:
@@ -186,8 +192,7 @@ def main():
             llm_params = jax.tree_util.tree_map(lambda a: jnp.asarray(a, dtype=jnp.float32), ck["params"])
             if is_main:
                 print(f"Loaded pretrained LLM weights from {ckpt_p}", flush=True)
-        params = init_vlm_params(key, vlm_cfg, llm_params=llm_params, vision_params=vis_params)
-    params = jax.device_put(params, replicated)
+        params = to_replicated(init_vlm_params(key, vlm_cfg, llm_params=llm_params, vision_params=vis_params))
 
     n_vis = count_params(params["vision"])
     n_proj = count_params(params["projector"])
@@ -258,7 +263,7 @@ def main():
         llm_lr_mult=args.llm_lr_mult,
         update_schedule=args.fixed_step_sweep or args.one_epoch,
     )
-    opt_state = jax.device_put(tx.init(params), replicated)
+    opt_state = jax.jit(tx.init, out_shardings=replicated)(params)
 
     def _train_step(params, opt_state, step, imgs, in_ids, tgt_ids, masks):
         # Accumulate grads across `grad_accum` microbatches via lax.scan
@@ -341,7 +346,7 @@ def main():
 
             if args.benchmark_json:
                 loaded = time.perf_counter()
-            step_arr = jax.device_put(jnp.array(step, dtype=jnp.int32), replicated)
+            step_arr = jax.make_array_from_process_local_data(replicated, np.array(step, dtype=np.int32))
             params, opt_state, loss, gnorm, lr = train_step(
                 params, opt_state, step_arr, imgs, in_ids, tgt_ids, masks
             )
