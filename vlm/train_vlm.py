@@ -88,6 +88,7 @@ def parse_args():
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--no_wandb", action="store_true")
     p.add_argument("--project", type=str, default="jax-robotics-vlm")
+    p.add_argument("--wandb_group", default=None)
     p.add_argument("--run_name", type=str, default=None)
 
     p.add_argument("--benchmark_json", help="Write timing metrics instead of saving checkpoints")
@@ -219,14 +220,23 @@ def main():
     def eval_step(params, im, x, y, m):
         return vlm_loss_fn(params, im, x, y, m, vlm_cfg, True)
 
+    effective = args.batch_size * args.grad_accum
     wandb_run = None
     if not args.no_wandb:
         import wandb
         wandb_run = wandb.init(
             project=args.project,
             name=args.run_name or f"vlm_{args.stage}",
-            config=vars(args),
+            group=args.wandb_group,
+            config={**vars(args), "effective_batch": effective,
+                    "slurm_job_id": os.getenv("SLURM_JOB_ID"),
+                    "array_task": os.getenv("SLURM_ARRAY_TASK_ID")},
         )
+
+        wandb_run.define_metric("images_seen")
+        wandb_run.define_metric("train/*", step_metric="images_seen")
+        wandb_run.define_metric("val/*", step_metric="images_seen")
+        print("W&B run:", wandb_run.url, flush=True)
 
     # 5. Training loop
     t0 = time.perf_counter()
@@ -256,7 +266,8 @@ def main():
                 if not np.isfinite([float(loss), float(gnorm)]).all():
                     raise FloatingPointError(f"Nonfinite benchmark step {step}")
 
-            if step % args.log_every == 0 or step == args.max_steps - 1:
+            metrics = {}
+            if step == 0 or (step + 1) % args.log_every == 0 or step == args.max_steps - 1:
                 loss_f, gnorm_f, lr_f = float(loss), float(gnorm), float(lr)
                 if not np.isfinite([loss_f, gnorm_f]).all():
                     raise FloatingPointError(f"Nonfinite loss or gradient at step {step}")
@@ -267,7 +278,7 @@ def main():
                     flush=True,
                 )
                 if wandb_run is not None:
-                    wandb_run.log({"train/loss": loss_f, "train/grad_norm": gnorm_f, "train/lr": lr_f}, step=step)
+                    metrics.update({"train/loss": loss_f, "train/grad_norm": gnorm_f, "train/lr": lr_f})
 
             evaluate = step > 0 and step % args.val_every == 0
             if args.fixed_eval:
@@ -285,16 +296,19 @@ def main():
                     raise FloatingPointError("Nonfinite validation loss")
                 print(f"--- step {step:5d} | val_loss {vloss:.4f} ---", flush=True)
                 if wandb_run is not None:
-                    wandb_run.log({"val/loss": vloss}, step=step)
+                    metrics["val/loss"] = vloss
                 last_val = vloss
                 if not args.benchmark_json:
                     save_vlm_ckpt(ckpt_path, step + 1, params, opt_state, vlm_cfg)
                 t0 = time.perf_counter()
 
+            if metrics:
+                metrics.update(images_seen=(step + 1) * effective, updates=step + 1)
+                wandb_run.log(metrics, step=step)
+
     if args.benchmark_json:
         device = jax.local_devices()[0]
         stats = device.memory_stats() or {}
-        effective = args.batch_size * args.grad_accum
         report = dict(device=device.device_kind, micro=args.batch_size, accum=args.grad_accum,
                       effective=effective, peak_lr=args.learning_rate, steps=len(durations),
                       images_s=effective * len(durations) / sum(durations),
@@ -304,8 +318,16 @@ def main():
                       loader_pct=100 * sum(load_times) / sum(durations),
                       peak_bytes=stats.get("peak_bytes_in_use"), limit_bytes=stats.get("bytes_limit"),
                       final_loss=float(loss), val_loss=last_val, curve=curve)
-        with open(args.benchmark_json, "w") as f:
+        # Other array tasks can read the shared directory while a trial finishes.
+        tmp = f"{args.benchmark_json}.{os.getpid()}.tmp"
+        with open(tmp, "w") as f:
             json.dump(report, f, allow_nan=False)
+        os.replace(tmp, args.benchmark_json)
+        if wandb_run is not None:
+            wandb_run.summary["images_per_sec"] = report["images_s"]
+            if curve:
+                wandb_run.summary["best_val_loss"] = min(p["val_loss"] for p in curve)
+                wandb_run.summary["final_val_loss"] = last_val
         print("Benchmark", report, flush=True)
     else:
         save_vlm_ckpt(ckpt_path, args.max_steps, params, opt_state, vlm_cfg)
