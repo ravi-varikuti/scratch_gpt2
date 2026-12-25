@@ -67,6 +67,8 @@ if [[ "${SLURM_NNODES:-1}" -eq 1 ]]; then
     # (avoids Slurm --gpus-per-task splitting CUDA_VISIBLE_DEVICES across same-node tasks).
     SLURM_NTASKS=1 "${CMD[@]}"
 else
-    # Multi-node: 1 process per task across InfiniBand via jax.distributed.initialize()
-    srun "${CMD[@]}"
+    # Multi-node: 1 process per task across InfiniBand via jax.distributed.initialize().
+    # --gpu-bind=none exposes all allocated GPUs on each node so mixed topologies (2+2, 2+1+1)
+    # keep full intra-node NVLink P2P without 'invalid device ordinal'.
+    srun --gpu-bind=none "${CMD[@]}"
 fi
