@@ -87,13 +87,16 @@ def benchmark(mesh, rank, world, operation, size, repeats):
         if operation == "all-reduce":
             return jax.lax.psum(v, "rank")
         if operation == "all-gather":
-            return jax.lax.all_gather(v, "rank", axis=0, tiled=True, to="invarying")
+            # One full vector per rank works across JAX versions without the
+            # newer "to" keyword or disabling shard_map's replication checks.
+            return jax.lax.all_gather(v, "rank", axis=0, tiled=True)[None, :]
         return jax.lax.psum_scatter(v, "rank", scatter_dimension=0, tiled=True)[None, :]
 
-    out = spec if operation == "reduce-scatter" else P()
+    out = P() if operation == "all-reduce" else spec
     fn = jax.jit(jax.shard_map(collective, mesh=mesh, in_specs=spec, out_specs=out))
     if operation == "all-gather":
-        expected = np.concatenate([values + i + 1 for i in range(world)])
+        gathered = np.concatenate([values + i + 1 for i in range(world)])
+        expected = np.broadcast_to(gathered, (world, n))
     else:
         expected = world * values + world * (world + 1) // 2
         if operation == "reduce-scatter":
