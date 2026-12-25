@@ -169,20 +169,26 @@ def build_vlm_optimizer(
     unfreeze_vision: bool = False,
     vision_lr_mult: float = 0.1,
     llm_lr_mult: float = 0.25,
+    update_schedule: bool = False,
 ):
     """
     Build stage-aware AdamW optimizer using `optax.multi_transform`:
       - stage='align': train projector only (vision & llm get `set_to_zero()` -> 0 optimizer state!)
       - stage='sft'  : train projector (1.0x LR) + llm (llm_lr_mult * LR) + optional vision (vision_lr_mult * LR)
     """
-    decay_steps = max(1, max_steps - warmup_steps)
-    schedule = optax.warmup_cosine_decay_schedule(
+    # Optax includes warmup in decay_steps. Preserve the historical schedule for old runs.
+    decay_steps = max_steps if update_schedule else max(1, max_steps - warmup_steps)
+    base_schedule = optax.warmup_cosine_decay_schedule(
         init_value=0.0,
         peak_value=learning_rate,
         warmup_steps=warmup_steps,
         decay_steps=decay_steps,
         end_value=learning_rate * 0.1,
     )
+
+    def schedule(count):
+        # AdamW uses zero-based counts. The fixed-step sweep trains on updates 1..N.
+        return base_schedule(count + 1 if update_schedule else count)
 
     def make_adamw(lr_mult: float):
         return optax.chain(

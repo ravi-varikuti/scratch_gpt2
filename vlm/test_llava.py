@@ -61,13 +61,14 @@ class TestAlignment(unittest.TestCase):
             subprocess.run(cmd, check=True)
             self.assertTrue((root / "latest.pkl").is_file())
             report = root / "metrics.json"
-            subprocess.run(cmd + ["--fixed_eval", "--llava_limit", "20", "--loader_workers", "2", "--prefetch", "2",
+            subprocess.run(cmd + ["--fixed_step_sweep", "--fixed_eval", "--llava_limit", "20", "--loader_workers", "2", "--prefetch", "2",
                                   "--benchmark_json", str(report), "--benchmark_skip", "1",
                                   "--ckpt_dir", str(root / "bench")], check=True)
             metrics = json.loads(report.read_text())
             self.assertEqual([point["images"] for point in metrics["curve"]], [8, 12])
             self.assertEqual(metrics["effective"], 4)
-            self.assertEqual(metrics["steps"], 2)
+            self.assertEqual(metrics["steps"], 3)
+            self.assertEqual(metrics["timed_steps"], 2)
             self.assertGreater(metrics["images_s"], 0)
             self.assertTrue(np.isfinite(metrics["val_loss"]))
             self.assertFalse((root / "bench" / "latest.pkl").exists())

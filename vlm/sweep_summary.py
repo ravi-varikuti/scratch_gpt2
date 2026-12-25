@@ -30,6 +30,11 @@ def summarize(rows):
     focused = 16 in groups or any(r["peak_lr"] in (0.003, 0.006, 0.008, 0.012) for r in rows)
     batches = (16, 32, 64, 128) if focused else (32, 64, 128, 256, 512)
     rates = (0.003, 0.004, 0.006, 0.008, 0.012) if focused else (1e-4, 3e-4, 1e-3, 2e-3, 4e-3)
+    fixed = rows[0].get("fixed_step_sweep", False)
+    if fixed:
+        batches = (16, 32, 64, 128, 256, 512)
+        rates = (0.002, 0.004, 0.006, 0.008, 0.012)
+        print(f"Fixed-step trials completed: {len(rows)}/30")
     if winner["peak_lr"] in (rates[0], rates[-1]):
         print("Winning LR is at the grid edge. Consider extending the sweep.")
     if not all(groups.get(b) for b in batches):
@@ -37,9 +42,12 @@ def summarize(rows):
         return
     if any({r["peak_lr"] for r in groups[b]} != set(rates) for b in batches):
         print("Incomplete LR grid. Interpret comparisons cautiously.")
-    for images in (8192, 16384, 24576):
-        target = min(p["val_loss"] for r in groups[128] for p in r["curve"] if p["images"] == images)
-        print(f"Target {target:.5f} (best batch 128 at {images} images)")
+        if fixed:
+            return
+    unit, budgets = ("updates", (250, 500, 750)) if fixed else ("images", (8192, 16384, 24576))
+    for budget in budgets:
+        target = min(p["val_loss"] for r in groups[128] for p in r["curve"] if p[unit] == budget)
+        print(f"Target {target:.5f} (best batch 128 at {budget} {unit})")
         print("batch   fastest_lr  updates   images  update_speedup_vs_half_batch")
         prev = None
         knee = None

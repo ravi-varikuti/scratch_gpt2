@@ -82,6 +82,8 @@ def parse_args():
     p.add_argument("--vision_lr_mult", type=float, default=0.05)
     p.add_argument("--log_every", type=int, default=10)
     p.add_argument("--val_every", type=int, default=100)
+    p.add_argument("--fixed_step_sweep", action="store_true",
+                   help="Use update-indexed LR, chart by updates and check the image budget")
     p.add_argument("--fixed_eval", action="store_true",
                    help="Reuse validation batches, evaluate after N updates and at the final update")
     p.add_argument("--val_batches", type=int, default=4)
@@ -171,6 +173,12 @@ def main():
                             for split in ("train", "val"))
     print(f"Dataset pairs | train: {len(train_ds):,} | val: {len(val_ds):,}", flush=True)
 
+    effective = args.batch_size * args.grad_accum
+    if args.fixed_step_sweep:
+        if not (args.llava_dir and args.fixed_eval and 0 < args.warmup_steps < args.max_steps):
+            raise ValueError("Fixed-step sweep needs LLaVA, fixed evaluation and valid warmup")
+        if args.max_steps * effective > len(train_ds):
+            raise ValueError("Not enough distinct training records for the requested update budget")
     fixed_batches = None
     if args.fixed_eval:
         if args.val_batches * args.batch_size > len(val_ds):
@@ -189,6 +197,7 @@ def main():
         unfreeze_vision=args.unfreeze_vision,
         vision_lr_mult=args.vision_lr_mult,
         llm_lr_mult=args.llm_lr_mult,
+        update_schedule=args.fixed_step_sweep,
     )
     opt_state = tx.init(params)
 
@@ -220,7 +229,6 @@ def main():
     def eval_step(params, im, x, y, m):
         return vlm_loss_fn(params, im, x, y, m, vlm_cfg, True)
 
-    effective = args.batch_size * args.grad_accum
     wandb_run = None
     if not args.no_wandb:
         import wandb
@@ -233,13 +241,14 @@ def main():
                     "array_task": os.getenv("SLURM_ARRAY_TASK_ID")},
         )
 
-        wandb_run.define_metric("images_seen")
-        wandb_run.define_metric("train/*", step_metric="images_seen")
-        wandb_run.define_metric("val/*", step_metric="images_seen")
+        axis = "updates" if args.fixed_step_sweep else "images_seen"
+        wandb_run.define_metric(axis)
+        wandb_run.define_metric("train/*", step_metric=axis)
+        wandb_run.define_metric("val/*", step_metric=axis)
         print("W&B run:", wandb_run.url, flush=True)
 
     # 5. Training loop
-    t0 = time.perf_counter()
+    training_start = t0 = time.perf_counter()
     ckpt_path = os.path.join(args.ckpt_dir, "latest.pkl")
     durations, load_times = [], []
     last_val = None
@@ -274,7 +283,7 @@ def main():
                 dt = time.perf_counter() - t0
                 t0 = time.perf_counter()
                 print(
-                    f"step {step:5d} | loss {loss_f:.4f} | gnorm {gnorm_f:.3f} | lr {lr_f:.2e} | {dt:.2f}s",
+                    f"update {step + 1:5d} | loss {loss_f:.4f} | gnorm {gnorm_f:.3f} | lr {lr_f:.2e} | {dt:.2f}s",
                     flush=True,
                 )
                 if wandb_run is not None:
@@ -291,10 +300,10 @@ def main():
                     weights.append(float(vm.sum()) if args.fixed_eval else 1.0)
                 vloss = float(np.average(vlosses, weights=weights))
                 curve.append(dict(updates=step + 1, images=(step + 1) * args.batch_size * args.grad_accum,
-                                  val_loss=vloss))
+                                  elapsed_s=time.perf_counter() - training_start, val_loss=vloss))
                 if not np.isfinite(vloss):
                     raise FloatingPointError("Nonfinite validation loss")
-                print(f"--- step {step:5d} | val_loss {vloss:.4f} ---", flush=True)
+                print(f"--- update {step + 1:5d} | val_loss {vloss:.4f} ---", flush=True)
                 if wandb_run is not None:
                     metrics["val/loss"] = vloss
                 last_val = vloss
@@ -303,14 +312,17 @@ def main():
                 t0 = time.perf_counter()
 
             if metrics:
-                metrics.update(images_seen=(step + 1) * effective, updates=step + 1)
+                metrics.update(images_seen=(step + 1) * effective, updates=step + 1,
+                               elapsed_s=time.perf_counter() - training_start)
                 wandb_run.log(metrics, step=step)
 
     if args.benchmark_json:
         device = jax.local_devices()[0]
         stats = device.memory_stats() or {}
-        report = dict(device=device.device_kind, micro=args.batch_size, accum=args.grad_accum,
-                      effective=effective, peak_lr=args.learning_rate, steps=len(durations),
+        report = dict(fixed_step_sweep=args.fixed_step_sweep, updates=args.max_steps,
+                      images_seen=args.max_steps * effective, elapsed_s=time.perf_counter() - training_start,
+                      device=device.device_kind, micro=args.batch_size, accum=args.grad_accum,
+                      effective=effective, peak_lr=args.learning_rate, steps=args.max_steps, timed_steps=len(durations),
                       images_s=effective * len(durations) / sum(durations),
                       median_ms=float(np.median(durations)) * 1000,
                       workers=args.loader_workers, prefetch=args.prefetch,
