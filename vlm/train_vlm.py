@@ -82,6 +82,8 @@ def parse_args():
     p.add_argument("--vision_lr_mult", type=float, default=0.05)
     p.add_argument("--log_every", type=int, default=10)
     p.add_argument("--val_every", type=int, default=100)
+    p.add_argument("--fixed_eval", action="store_true",
+                   help="Reuse validation batches, evaluate after N updates and at the final update")
     p.add_argument("--val_batches", type=int, default=4)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--no_wandb", action="store_true")
@@ -168,6 +170,14 @@ def main():
                             for split in ("train", "val"))
     print(f"Dataset pairs | train: {len(train_ds):,} | val: {len(val_ds):,}", flush=True)
 
+    fixed_batches = None
+    if args.fixed_eval:
+        if args.val_batches * args.batch_size > len(val_ds):
+            raise ValueError("Fixed validation exceeds the held-out split")
+        fixed_batches = [val_ds.sample_batch(args.batch_size) for _ in range(args.val_batches)]
+        # Keep the same training examples across trials despite the extra evaluation work.
+        print(f"Fixed evaluation: {args.val_batches * args.batch_size} examples", flush=True)
+
     # 4. Stage-aware optimizer & compiled train/eval steps
     freeze_vision = not (args.stage == "sft" and args.unfreeze_vision)
     tx, schedule = build_vlm_optimizer(
@@ -223,6 +233,7 @@ def main():
     ckpt_path = os.path.join(args.ckpt_dir, "latest.pkl")
     durations, load_times = [], []
     last_val = None
+    curve = []
     with training_batches(train_ds, args.batch_size, args.grad_accum, args.max_steps,
                           args.loader_workers, args.prefetch) as next_batch:
         for step in range(args.max_steps):
@@ -258,12 +269,18 @@ def main():
                 if wandb_run is not None:
                     wandb_run.log({"train/loss": loss_f, "train/grad_norm": gnorm_f, "train/lr": lr_f}, step=step)
 
-            if step % args.val_every == 0 and step > 0:
-                vlosses = []
-                for _ in range(args.val_batches):
-                    vim, vx, vy, vm = val_ds.sample_batch(args.batch_size)
-                    vlosses.append(float(eval_step(params, jnp.asarray(vim), jnp.asarray(vx), jnp.asarray(vy), jnp.asarray(vm))))
-                vloss = float(np.mean(vlosses))
+            evaluate = step > 0 and step % args.val_every == 0
+            if args.fixed_eval:
+                evaluate = (step + 1) % args.val_every == 0 or step + 1 == args.max_steps
+            if evaluate:
+                batches = fixed_batches or (val_ds.sample_batch(args.batch_size) for _ in range(args.val_batches))
+                vlosses, weights = [], []
+                for vim, vx, vy, vm in batches:
+                    vlosses.append(float(eval_step(params, *map(jnp.asarray, (vim, vx, vy, vm)))))
+                    weights.append(float(vm.sum()) if args.fixed_eval else 1.0)
+                vloss = float(np.average(vlosses, weights=weights))
+                curve.append(dict(updates=step + 1, images=(step + 1) * args.batch_size * args.grad_accum,
+                                  val_loss=vloss))
                 if not np.isfinite(vloss):
                     raise FloatingPointError("Nonfinite validation loss")
                 print(f"--- step {step:5d} | val_loss {vloss:.4f} ---", flush=True)
@@ -286,7 +303,7 @@ def main():
                       input_ms=1000 * sum(load_times) / len(load_times),
                       loader_pct=100 * sum(load_times) / sum(durations),
                       peak_bytes=stats.get("peak_bytes_in_use"), limit_bytes=stats.get("bytes_limit"),
-                      final_loss=float(loss), val_loss=last_val)
+                      final_loss=float(loss), val_loss=last_val, curve=curve)
         with open(args.benchmark_json, "w") as f:
             json.dump(report, f, allow_nan=False)
         print("Benchmark", report, flush=True)
