@@ -183,19 +183,12 @@ class RoboticsVLMDataset:
     def _indices(self, batch_size):
         return self.rng.integers(0, len(self.pairs), size=(batch_size,))
 
-    def sample_batch(self, batch_size: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        idxs = self._indices(batch_size)
-        imgs, in_ids, tgt_ids, masks = [], [], [], []
-        for i in idxs:
-            img_path, prompt, target = self.pairs[int(i)]
-            imgs.append(self._load_image(img_path))
-            inp, tgt, m = self._encode_pair(prompt, target)
-            in_ids.append(inp)
-            tgt_ids.append(tgt)
-            masks.append(m)
-        return (
-            np.stack(imgs, axis=0),
-            np.stack(in_ids, axis=0),
-            np.stack(tgt_ids, axis=0),
-            np.stack(masks, axis=0),
-        )
+    def _sample(self, index):
+        path, prompt, target = self.pairs[int(index)]
+        return self._load_image(path), *self._encode_pair(prompt, target)
+
+    def sample_batch(self, batch_size: int, pool=None):
+        # Both map variants preserve index order, regardless of decode completion order.
+        indices = self._indices(batch_size)
+        samples = (pool.map if pool is not None else map)(self._sample, indices)
+        return tuple(np.stack(parts) for parts in zip(*samples))

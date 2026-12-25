@@ -1,0 +1,48 @@
+"""Bounded host-side prefetch. Only the training thread touches JAX."""
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
+
+import numpy as np
+
+
+@contextmanager
+def training_batches(dataset, batch_size, grad_accum, steps, workers=0, prefetch=0):
+    """Yield a callable returning one optimizer step of ordered NumPy microbatches.
+
+    A single producer owns the sampler. Decoder threads share the read-only ZIP
+    index, but decode independent JPEG buffers. Zero workers uses serial decoding.
+    """
+    if workers < 0 or prefetch < 0:
+        raise ValueError("workers and prefetch must be nonnegative")
+    with ExitStack() as stack:
+        pool = None
+        if workers:
+            pool = stack.enter_context(ThreadPoolExecutor(workers, thread_name_prefix="decode"))
+
+        def load_step():
+            batches = [dataset.sample_batch(batch_size, pool) for _ in range(grad_accum)]
+            return tuple(np.stack(parts) for parts in zip(*batches))
+
+        if not prefetch:
+            yield load_step
+            return
+
+        # Close the producer before its decoder pool, including on training errors.
+        producer = stack.enter_context(ThreadPoolExecutor(1, thread_name_prefix="prefetch"))
+        pending = deque(producer.submit(load_step) for _ in range(min(steps, prefetch)))
+        remaining = steps - len(pending)
+
+        def next_batch():
+            nonlocal remaining
+            batch = pending.popleft().result()
+            if remaining:
+                pending.append(producer.submit(load_step))
+                remaining -= 1
+            return batch
+
+        try:
+            yield next_batch
+        finally:
+            for future in pending:
+                future.cancel()

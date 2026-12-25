@@ -31,6 +31,7 @@ import optax
 
 from config import GPTConfig, load_experiment_yaml
 from model import count_params
+from vlm.batches import training_batches
 from vlm.siglip import SigLIPConfig, load_siglip_from_hf
 from vlm.vlm_data import RoboticsVLMDataset
 from vlm.vlm_model import VLMConfig, build_vlm_optimizer, init_vlm_params, vlm_loss_fn
@@ -66,6 +67,9 @@ def parse_args():
     p.add_argument("--random_siglip", action="store_true", help="Random tiny SigLIP for fast smoke tests")
     p.add_argument("--unfreeze_vision", action="store_true", help="Also fine-tune SigLIP in Stage 2")
     p.add_argument("--ckpt_dir", type=str, default="checkpoints/vlm_run")
+
+    p.add_argument("--loader_workers", type=int, default=0, help="Parallel image decoder threads")
+    p.add_argument("--prefetch", type=int, default=0, help="Optimizer batches to prepare ahead on CPU")
 
     # Training hyperparams
     p.add_argument("--batch_size", type=int, default=8)
@@ -219,59 +223,56 @@ def main():
     ckpt_path = os.path.join(args.ckpt_dir, "latest.pkl")
     durations, load_times = [], []
     last_val = None
-    for step in range(args.max_steps):
-        if args.benchmark_json:
-            start = time.perf_counter()
-        # Sample grad_accum microbatches
-        mb_im, mb_x, mb_y, mb_m = zip(*(train_ds.sample_batch(args.batch_size) for _ in range(args.grad_accum)))
-        imgs = jnp.asarray(np.stack(mb_im, axis=0))
-        in_ids = jnp.asarray(np.stack(mb_x, axis=0))
-        tgt_ids = jnp.asarray(np.stack(mb_y, axis=0))
-        masks = jnp.asarray(np.stack(mb_m, axis=0))
+    with training_batches(train_ds, args.batch_size, args.grad_accum, args.max_steps,
+                          args.loader_workers, args.prefetch) as next_batch:
+        for step in range(args.max_steps):
+            if args.benchmark_json:
+                start = time.perf_counter()
+            imgs, in_ids, tgt_ids, masks = map(jnp.asarray, next_batch())
 
-        if args.benchmark_json:
-            loaded = time.perf_counter()
-        params, opt_state, loss, gnorm, lr = train_step(
-            params, opt_state, jnp.array(step, dtype=jnp.int32), imgs, in_ids, tgt_ids, masks
-        )
-
-        if args.benchmark_json:
-            # Include input I/O, transfers and the entire optimizer update, even with async JAX.
-            jax.block_until_ready((params, opt_state, loss, gnorm))
-            if step >= args.benchmark_skip:
-                durations.append(time.perf_counter() - start)
-                load_times.append(loaded - start)
-            if not np.isfinite([float(loss), float(gnorm)]).all():
-                raise FloatingPointError(f"Nonfinite benchmark step {step}")
-
-        if step % args.log_every == 0 or step == args.max_steps - 1:
-            loss_f, gnorm_f, lr_f = float(loss), float(gnorm), float(lr)
-            if not np.isfinite([loss_f, gnorm_f]).all():
-                raise FloatingPointError(f"Nonfinite loss or gradient at step {step}")
-            dt = time.perf_counter() - t0
-            t0 = time.perf_counter()
-            print(
-                f"step {step:5d} | loss {loss_f:.4f} | gnorm {gnorm_f:.3f} | lr {lr_f:.2e} | {dt:.2f}s",
-                flush=True,
+            if args.benchmark_json:
+                loaded = time.perf_counter()
+            params, opt_state, loss, gnorm, lr = train_step(
+                params, opt_state, jnp.array(step, dtype=jnp.int32), imgs, in_ids, tgt_ids, masks
             )
-            if wandb_run is not None:
-                wandb_run.log({"train/loss": loss_f, "train/grad_norm": gnorm_f, "train/lr": lr_f}, step=step)
 
-        if step % args.val_every == 0 and step > 0:
-            vlosses = []
-            for _ in range(args.val_batches):
-                vim, vx, vy, vm = val_ds.sample_batch(args.batch_size)
-                vlosses.append(float(eval_step(params, jnp.asarray(vim), jnp.asarray(vx), jnp.asarray(vy), jnp.asarray(vm))))
-            vloss = float(np.mean(vlosses))
-            if not np.isfinite(vloss):
-                raise FloatingPointError("Nonfinite validation loss")
-            print(f"--- step {step:5d} | val_loss {vloss:.4f} ---", flush=True)
-            if wandb_run is not None:
-                wandb_run.log({"val/loss": vloss}, step=step)
-            last_val = vloss
-            if not args.benchmark_json:
-                save_vlm_ckpt(ckpt_path, step + 1, params, opt_state, vlm_cfg)
-            t0 = time.perf_counter()
+            if args.benchmark_json:
+                # Include input I/O, transfers and the entire optimizer update, even with async JAX.
+                jax.block_until_ready((params, opt_state, loss, gnorm))
+                if step >= args.benchmark_skip:
+                    durations.append(time.perf_counter() - start)
+                    load_times.append(loaded - start)
+                if not np.isfinite([float(loss), float(gnorm)]).all():
+                    raise FloatingPointError(f"Nonfinite benchmark step {step}")
+
+            if step % args.log_every == 0 or step == args.max_steps - 1:
+                loss_f, gnorm_f, lr_f = float(loss), float(gnorm), float(lr)
+                if not np.isfinite([loss_f, gnorm_f]).all():
+                    raise FloatingPointError(f"Nonfinite loss or gradient at step {step}")
+                dt = time.perf_counter() - t0
+                t0 = time.perf_counter()
+                print(
+                    f"step {step:5d} | loss {loss_f:.4f} | gnorm {gnorm_f:.3f} | lr {lr_f:.2e} | {dt:.2f}s",
+                    flush=True,
+                )
+                if wandb_run is not None:
+                    wandb_run.log({"train/loss": loss_f, "train/grad_norm": gnorm_f, "train/lr": lr_f}, step=step)
+
+            if step % args.val_every == 0 and step > 0:
+                vlosses = []
+                for _ in range(args.val_batches):
+                    vim, vx, vy, vm = val_ds.sample_batch(args.batch_size)
+                    vlosses.append(float(eval_step(params, jnp.asarray(vim), jnp.asarray(vx), jnp.asarray(vy), jnp.asarray(vm))))
+                vloss = float(np.mean(vlosses))
+                if not np.isfinite(vloss):
+                    raise FloatingPointError("Nonfinite validation loss")
+                print(f"--- step {step:5d} | val_loss {vloss:.4f} ---", flush=True)
+                if wandb_run is not None:
+                    wandb_run.log({"val/loss": vloss}, step=step)
+                last_val = vloss
+                if not args.benchmark_json:
+                    save_vlm_ckpt(ckpt_path, step + 1, params, opt_state, vlm_cfg)
+                t0 = time.perf_counter()
 
     if args.benchmark_json:
         device = jax.local_devices()[0]
@@ -281,6 +282,8 @@ def main():
                       effective=effective, peak_lr=args.learning_rate, steps=len(durations),
                       images_s=effective * len(durations) / sum(durations),
                       median_ms=float(np.median(durations)) * 1000,
+                      workers=args.loader_workers, prefetch=args.prefetch,
+                      input_ms=1000 * sum(load_times) / len(load_times),
                       loader_pct=100 * sum(load_times) / sum(durations),
                       peak_bytes=stats.get("peak_bytes_in_use"), limit_bytes=stats.get("bytes_limit"),
                       final_loss=float(loss), val_loss=last_val)

@@ -11,6 +11,7 @@ from zipfile import ZipFile
 import numpy as np
 from PIL import Image
 
+from vlm.batches import training_batches
 from vlm.llava_data import ANNOTATIONS, LLaVAAlignment
 
 
@@ -39,6 +40,17 @@ class TestAlignment(unittest.TestCase):
                 self.assertEqual(train.enc.decode(x[0,:np.argmax(m[0])+1].tolist()),
                                  "User: Describe this.\nAssistant: ")
                 self.assertEqual(y[0,m[0]>0].tolist(), train.enc.encode("red square")+[train.eot])
+            # Compare entire batches across epoch boundaries, including the final partial queue.
+            sync, _ = LLaVAAlignment.splits(root, 64, 32, 0)
+            parallel, _ = LLaVAAlignment.splits(root, 64, 32, 0)
+            with sync.archive, parallel.archive, training_batches(sync, 3, 2, 7) as baseline, \
+                    training_batches(parallel, 3, 2, 7, workers=4, prefetch=2) as async_batch:
+                for _ in range(7):
+                    for expected, actual in zip(baseline(), async_batch(), strict=True):
+                        np.testing.assert_array_equal(expected, actual)
+            with self.assertRaises(ValueError), training_batches(sync, 2, 1, 3, 2, 2) as closed:
+                closed()  # Closed ZIP errors reach the training thread.
+
             cmd = [sys.executable, "-m", "vlm.train_vlm", "--llava_dir", tmp,
                             "--llava_limit", "10", "--random_siglip", "--no_wandb",
                             "--ckpt_dir", tmp, "--max_steps", "3", "--warmup_steps", "1",
@@ -49,7 +61,8 @@ class TestAlignment(unittest.TestCase):
             subprocess.run(cmd, check=True)
             self.assertTrue((root / "latest.pkl").is_file())
             report = root / "metrics.json"
-            subprocess.run(cmd + ["--benchmark_json", str(report), "--benchmark_skip", "1",
+            subprocess.run(cmd + ["--loader_workers", "2", "--prefetch", "2",
+                                  "--benchmark_json", str(report), "--benchmark_skip", "1",
                                   "--ckpt_dir", str(root / "bench")], check=True)
             metrics = json.loads(report.read_text())
             self.assertEqual(metrics["effective"], 4)
