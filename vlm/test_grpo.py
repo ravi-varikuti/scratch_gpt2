@@ -20,20 +20,25 @@ from vlm.vlm_model import VLMConfig, init_vlm_params
 
 class TestGRPO(unittest.TestCase):
     def test_verifiable_rewards(self):
-        # Exact point hit -> 1.2, far miss -> lower, invalid -> 0.0
+        # Exact point hit (both [x, y] and Molmo <point>x y</point>) -> 1.2
         self.assertAlmostEqual(score_rollout("object_ref", "[[500,500]]", "[[500,500]]"), 1.2, places=4)
+        self.assertAlmostEqual(
+            score_rollout("object_ref", "[<point>500 500</point>]", "[<point>500 500</point>]"),
+            1.2,
+            places=4,
+        )
         self.assertGreater(
-            score_rollout("object_ref", "[[520,500]]", "[[500,500]]"),
-            score_rollout("object_ref", "[[900,900]]", "[[500,500]]"),
+            score_rollout("object_ref", "[<point>520 500</point>]", "[<point>500 500</point>]"),
+            score_rollout("object_ref", "[<point>900 900</point>]", "[<point>500 500</point>]"),
         )
         self.assertEqual(score_rollout("object_ref", "no coords", "[[500,500]]"), 0.0)
         # Box IoU
         self.assertAlmostEqual(score_rollout("affordance", "[100,100,300,300]", "[100,100,300,300]"), 1.2, places=4)
         # Trajectory
         self.assertAlmostEqual(score_rollout("trajectory", "[[100,100],[500,500]]", "[[100,100],[500,500]]"), 1.2, places=4)
-        # 3D choice
-        self.assertEqual(score_rollout("refspatial", "A", "A"), 1.0)
-        self.assertEqual(score_rollout("refspatial", "B", "A"), 0.0)
+        # 3D choice (exact '(A)' vs '(B)' extraction)
+        self.assertEqual(score_rollout("refspatial", "(A) yes", "(A) yes"), 1.0)
+        self.assertEqual(score_rollout("refspatial", "(B) no", "(A) yes"), 0.0)
 
     def test_grpo_rollout_and_update_end_to_end(self):
         with TemporaryDirectory() as tmp:

@@ -45,6 +45,7 @@ from vlm.generate_vlm import (
     box_iou,
     min_point_dist,
     parse_box_1000,
+    parse_choice_letter,
     parse_points_1000,
     path_ade_epe,
 )
@@ -80,9 +81,8 @@ def score_rollout(source: str, pred: str, gt: str) -> float:
         ade, _ = path_ade_epe(p_pts, g_pts)
         return 0.2 + math.exp(-ade / 150.0)
     if source == "refspatial":
-        p_norm = pred.strip().lower()[:32]
-        g_norm = gt.strip().lower()[:32]
-        return 1.0 if (p_norm == g_norm or (g_norm and p_norm.startswith(g_norm[:1]))) else 0.0
+        pc, gc = parse_choice_letter(pred), parse_choice_letter(gt)
+        return 1.0 if (pc and pc == gc) else 0.0
     if source == "embodied_think":
         if pred.count("<think>") == 1 and pred.count("</think>") == 1:
             a, b = pred.index("<think>") + 7, pred.index("</think>")

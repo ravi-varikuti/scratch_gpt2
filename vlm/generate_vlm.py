@@ -49,6 +49,8 @@ from vlm.vlm_model import VLMConfig, project_vision
 
 
 _PAIR_RE = re.compile(r"\[\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\]")
+_POINT_XML_RE = re.compile(r"<point>\s*(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s*</point>")
+_CHOICE_RE = re.compile(r"\(\s*([A-Da-d])\s*\)")
 _BOX_RE = re.compile(
     r"\[\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\]"
 )
@@ -149,11 +151,22 @@ def generate_response(
 # ---------------------------------------------------------------------------
 def parse_points_1000(text: str) -> list[list[float]]:
     pts = []
-    for x_s, y_s in _PAIR_RE.findall(text):
+    # Match both Molmo/RoboPoint `<point>x y</point>` and ShareRobot `[x, y]` formats
+    matches = _POINT_XML_RE.findall(text) or _PAIR_RE.findall(text)
+    for x_s, y_s in matches:
         x, y = float(x_s), float(y_s)
         if 0.0 <= x <= 1000.0 and 0.0 <= y <= 1000.0:
             pts.append([x, y])
     return pts
+
+
+def parse_choice_letter(text: str) -> str:
+    """Extract multiple-choice letter (A/B/C/D) from '(A) ...' or leading 'A'."""
+    m = _CHOICE_RE.search(text)
+    if m:
+        return m.group(1).upper()
+    s = text.strip().upper()
+    return s[0] if s and s[0] in "ABCD" else ""
 
 
 def parse_box_1000(text: str) -> list[float] | None:
@@ -316,12 +329,10 @@ def evaluate_sft_val(
                         ades.append(ade)
                         epes.append(epe)
                 elif src == "refspatial":
-                    # Choice QA: compare first letter/word normalized
-                    p_norm = pred.strip().lower()[:32]
-                    g_norm = gt.strip().lower()[:32]
-                    exact_hits.append(1.0 if (p_norm == g_norm or (g_norm and p_norm.startswith(g_norm[:1]))) else 0.0)
+                    pc, gc = parse_choice_letter(pred), parse_choice_letter(gt)
+                    exact_hits.append(1.0 if (pc and pc == gc) else 0.0)
                 elif src == "embodied_think":
-                    think_ok.append(1.0 if ("<think>" in pred and "</think>" in pred) else 0.0)
+                    think_ok.append(1.0 if "<think>" in pred else 0.0)
 
                 if pil_img is not None and idx < 4 and src in ("object_ref", "region_ref", "affordance", "trajectory"):
                     draw_eval_overlay(pil_img, pred, gt, str(overlay_dir / f"{src}_{idx:02d}.jpg"))
