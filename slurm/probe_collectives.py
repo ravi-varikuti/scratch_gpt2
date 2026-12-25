@@ -16,14 +16,20 @@ def distributed_array(mesh, spec, local):
 
 def verify(result, expected):
     # Check the full local result once. Propagate failures before the next collective.
-    actual = np.asarray(result.addressable_data(0))
-    err = float(np.max(np.abs(actual - expected))) if actual.shape == expected.shape else np.inf
+    err = 0.0
+    for shard in result.addressable_shards:
+        actual = np.asarray(shard.data)
+        target = expected[shard.index]
+        if actual.shape != target.shape or not np.isfinite(actual).all():
+            err = np.inf
+            break
+        err = max(err, float(np.max(np.abs(actual - target))))
     errors = np.asarray(hosts.process_allgather(np.float32(err)))
     if not np.all(np.isfinite(errors) & (errors == 0)):
         raise RuntimeError(f"Per-rank maximum absolute errors: {errors}")
 
 
-def measure(run, name, world, repeats):
+def measure(run, name, repeats):
     """Exclude compilation and warmup, then time the slowest rank per iteration."""
     for _ in range(4):
         jax.block_until_ready(run())
@@ -33,7 +39,7 @@ def measure(run, name, world, repeats):
         start = time.perf_counter()
         jax.block_until_ready(run())
         durations.append(time.perf_counter() - start)
-    times = np.asarray(hosts.process_allgather(np.array(durations, np.float32))).reshape(world, repeats)
+    times = np.asarray(hosts.process_allgather(np.array(durations, np.float32))).reshape(jax.process_count(), repeats)
     return times.max(axis=0)
 
 
@@ -49,14 +55,17 @@ def check_matmul(mesh, rank, world, side=64, inner=None, repeats=0):
 
     fn = jax.jit(jax.shard_map(partial, mesh=mesh, in_specs=(P(None, "rank"), P("rank", None)),
                                out_specs=P()))
-    x = distributed_array(mesh, P(None, "rank"), np.full((side, width), rank + 1, np.float32))
-    w = distributed_array(mesh, P("rank", None), np.full((width, side), rank + 2, np.float32))
+    local_ranks = [i for i, d in enumerate(mesh.devices.flat) if d.process_index == rank]
+    cols = np.concatenate([np.full((side, width), i + 1, np.float32) for i in local_ranks], axis=1)
+    rows = np.concatenate([np.full((width, side), i + 2, np.float32) for i in local_ranks])
+    x = distributed_array(mesh, P(None, "rank"), cols)
+    w = distributed_array(mesh, P("rank", None), rows)
     expected = width * sum((i + 1) * (i + 2) for i in range(world))
     verify(fn(x, w), np.full((side, side), expected, np.float32))
     if rank == 0:
         print(f"PASS sharded matmul {x.shape} @ {w.shape}, summed output = {expected}")
     if repeats:
-        times = measure(lambda: fn(x, w), "matmul", world, repeats)
+        times = measure(lambda: fn(x, w), "matmul", repeats)
         return dict(side=side, inner=inner, median_ms=float(np.median(times)*1000),
                     p95_ms=float(np.percentile(times, 95)*1000))
 
@@ -68,9 +77,10 @@ def benchmark(mesh, rank, world, operation, size, repeats):
     chunk = n // world
     width = chunk if operation == "all-gather" else n
     values = np.arange(width, dtype=np.int32) % 31
-    local = (values + rank + 1).astype(np.float32)
+    local_ranks = [i for i, d in enumerate(mesh.devices.flat) if d.process_index == rank]
+    local = np.stack([(values + i + 1).astype(np.float32) for i in local_ranks])
     spec = P("rank", None)
-    x = distributed_array(mesh, spec, local[None, :])
+    x = distributed_array(mesh, spec, local)
 
     def collective(block):
         v = block[0]
@@ -87,9 +97,9 @@ def benchmark(mesh, rank, world, operation, size, repeats):
     else:
         expected = world * values + world * (world + 1) // 2
         if operation == "reduce-scatter":
-            expected = expected.reshape(world, chunk)[rank:rank+1]
+            expected = expected.reshape(world, chunk)
     verify(fn(x), expected)
-    times = measure(lambda: fn(x), f"{operation}-{size}", world, repeats)
+    times = measure(lambda: fn(x), f"{operation}-{size}", repeats)
     median, p95 = np.percentile(times, [50, 95])
     if rank == 0:
         print(f"PASS {operation:15} {size/1024:8.0f} KiB  {median*1e3:9.3f} ms  "

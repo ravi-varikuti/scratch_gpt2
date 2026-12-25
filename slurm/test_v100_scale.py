@@ -27,11 +27,11 @@ class TestScaling(unittest.TestCase):
             calls = (root / "calls").read_text().splitlines()
             self.assertEqual(len(calls), 6)
             for i, (n, call) in enumerate(zip((2, 4, 8, 16, 32, 64), calls)):
-                for option in (f"--nodes={n//2}", f"--ntasks={n}", f"--gpus=v100:{n}",
+                for option in (f"--nodes={n//2}", f"--ntasks={n//2}", f"--gpus=v100:{n}",
                                "--constraint=gpu_type_v100_16gb"):
                     self.assertIn(option, call.split())
                 if i:
-                    self.assertIn(f"--dependency=afterany:{i}", call.split())
+                    self.assertIn(f"--dependency=afterok:{i}", call.split())
                 else:
                     self.assertNotIn("--dependency", call)
             env.update(PARALLEL="1", V100_GB="32")

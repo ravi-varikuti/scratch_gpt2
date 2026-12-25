@@ -43,7 +43,7 @@ def training(mesh, rank, world, smoke):
     rng = np.random.default_rng(42 + rank)
     batches = []
     for _ in range(4):
-        tok = rng.integers(0, cfg.vocab_size, (1, local_batch, cfg.seq_len + 1), dtype=np.int32)
+        tok = rng.integers(0, cfg.vocab_size, (1, local_batch * jax.local_device_count(), cfg.seq_len + 1), dtype=np.int32)
         batches.append(tuple(distributed_array(mesh, shards.spec, a)
                              for a in (tok[:, :, :-1], tok[:, :, 1:])))
     indices = [jax.device_put(np.int32(i), replica) for i in range(warm + steps)]
@@ -59,7 +59,7 @@ def training(mesh, rank, world, smoke):
         if i >= warm:
             times.append(elapsed)
             metrics.append(m)
-    samples = np.asarray(hosts.process_allgather(np.asarray(times, np.float32))).reshape(world, steps)
+    samples = np.asarray(hosts.process_allgather(np.asarray(times, np.float32))).reshape(jax.process_count(), steps)
     slowest = samples.max(axis=0).astype(float)
     losses = np.array([float(m["loss"]) for m in metrics])
     skipped = sum(int(m["skipped"]) for m in metrics)
@@ -77,22 +77,29 @@ def training(mesh, rank, world, smoke):
 
 
 def main():
-    rank, world = int(os.environ["SLURM_PROCID"]), int(os.environ["SLURM_NTASKS"])
+    rank = int(os.environ["SLURM_PROCID"])
+    processes = int(os.environ["SLURM_NTASKS"])
+    world = 2 * processes
     smoke = os.environ.get("PROBE_CPU_TEST") == "1"
     if world not in (2, 4, 8, 16, 32, 64):
         raise ValueError("Unsupported GPU count")
     out = Path(os.environ["SCALE_DIR"])
-    jax.distributed.initialize(coordinator_address=os.environ["PROBE_COORDINATOR"],
-                               num_processes=world, process_id=rank, local_device_ids=[0],
-                               initialization_timeout=240)
+    print(f"process={rank}/{processes} host={socket.gethostname()} "
+          f"CUDA_VISIBLE_DEVICES={os.getenv('CUDA_VISIBLE_DEVICES')} "
+          f"SLURM_STEP_GPUS={os.getenv('SLURM_STEP_GPUS')}", flush=True)
+    # One Slurm task owns both GPUs on a node. The local CUDA namespace is
+    # relative to that allocation. Bypass Slurm auto-detection of one GPU per rank.
+    if processes > 1:
+        jax.distributed.initialize(coordinator_address=os.environ["PROBE_COORDINATOR"],
+                                   num_processes=processes, process_id=rank,
+                                   local_device_ids=[0, 1], initialization_timeout=240)
     try:
-        devices = sorted(jax.devices(), key=lambda d: d.process_index)
-        if [d.process_index for d in devices] != list(range(world)):
-            raise RuntimeError(f"Expected a single device per rank: {devices}")
+        devices = sorted(jax.devices(), key=lambda d: (d.process_index, d.id))
+        if [d.process_index for d in devices] != [i // 2 for i in range(world)]:
+            raise RuntimeError(f"Expected two devices per process: {devices}")
         if not smoke and any(d.platform != "gpu" or "V100" not in d.device_kind for d in devices):
             raise RuntimeError(f"Expected V100 GPUs: {devices}")
-        print(f"rank {rank}/{world} host={socket.gethostname()} visible={os.getenv('CUDA_VISIBLE_DEVICES')} "
-              f"device={devices[rank].device_kind}", flush=True)
+        print(f"process={rank} local={jax.local_devices()} global_devices={len(devices)}", flush=True)
         mesh = Mesh(np.array(devices), ("rank",))
         repeats = 3 if smoke else 30
         matmul = check_matmul(mesh, rank, world, side=32 if smoke else 1024,
@@ -103,15 +110,16 @@ def main():
         train = training(mesh, rank, world, smoke)
         hosts.sync_global_devices("scaling-complete")
         if rank == 0:
-            data = dict(gpus=world, cpu_test=smoke, job=os.getenv("SLURM_JOB_ID"),
+            data = dict(gpus=world, processes=processes, cpu_test=smoke, job=os.getenv("SLURM_JOB_ID"),
                         nodes=os.getenv("SLURM_JOB_NODELIST"), device=devices[0].device_kind,
                         jax=jax.__version__, matmul=matmul, collectives=comms, train=train)
             tmp = out / f"g{world}.tmp"
             tmp.write_text(json.dumps(data, indent=2, allow_nan=False))
             tmp.replace(out / f"g{world}.json")
-            print(f"PASS {world} ranks, results in {out}", flush=True)
+            print(f"PASS {world} devices, {processes} processes, results in {out}", flush=True)
     finally:
-        jax.distributed.shutdown()
+        if processes > 1:
+            jax.distributed.shutdown()
 
 
 if __name__ == "__main__":

@@ -1,7 +1,6 @@
 # V100 scaling on Palmetto
 
-Run from the repo root on the login node. Each allocation starts two independent
-JAX processes per host with one visible V100 apiece. The processes form one mesh.
+Run from the repo root on the login node. Slurm starts one JAX process per host with two visible V100s. The global mesh includes both GPUs on every host.
 Use the same GPU memory class throughout a comparison.
 
 ```bash
@@ -13,7 +12,7 @@ PARALLEL=1 bash slurm/submit_v100_scale.sh
 ```
 
 The default six jobs use 2, 4, 8, 16, 32 and 64 V100 16 GB GPUs. Dependencies
-(`afterany`) prevent overlap even when a smaller run fails. Parallel mode issues
+(`afterok`) prevent overlap and cancel dependent runs if a smaller run fails. Parallel mode issues
 six independent requests, potentially competing for 126 GPUs. Slurm policy and
 available nodes determine when each starts. Each allocation has a 30-minute limit.
 

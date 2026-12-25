@@ -19,10 +19,10 @@ echo "Summary: python -m slurm.v100_summary '$out'"
 dep=()
 for n in "$@"; do
     nodes=$((n / 2))
-    job=$(sbatch --parsable "${dep[@]}" --nodes="$nodes" --ntasks="$n" --gpus="v100:$n" \
+    job=$(sbatch --parsable "${dep[@]}" --nodes="$nodes" --ntasks="$nodes" --gpus="v100:$n" \
         --constraint="gpu_type_v100_${gb}gb" --job-name="v100_${n}g" \
         --output="$out/g${n}_%j.out" slurm/v100_scale.sbatch "$out")
     job=${job%%;*}
     echo "$job $n GPUs $nodes nodes" | tee -a "$out/jobs.txt"
-    if [[ ${PARALLEL:-0} != 1 ]]; then dep=("--dependency=afterany:$job"); fi
+    if [[ ${PARALLEL:-0} != 1 ]]; then dep=("--dependency=afterok:$job" --kill-on-invalid-dep=yes); fi
 done
