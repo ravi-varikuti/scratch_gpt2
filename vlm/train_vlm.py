@@ -114,7 +114,13 @@ def parse_args():
 def main():
     args = parse_args()
     if int(os.environ.get("SLURM_NTASKS", "1")) > 1:
-        jax.distributed.initialize()
+        # When Slurm uses --gpus-per-task=1, each task only sees 1 GPU in CUDA_VISIBLE_DEVICES
+        # (index 0), whereas JAX's default Slurm hook expects SLURM_LOCALID as the device index.
+        cvd = [x for x in os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",") if x.strip()]
+        if len(cvd) == 1:
+            jax.distributed.initialize(local_device_ids=[0])
+        else:
+            jax.distributed.initialize()
     is_main = jax.process_index() == 0
     num_hosts = jax.process_count()
     num_devices = jax.device_count()
